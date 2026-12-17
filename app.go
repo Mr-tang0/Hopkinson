@@ -25,6 +25,22 @@ type App struct {
 	ctx           context.Context
 	hopBar        *backend.SignalProcessor
 	updateService *backend.UpdateService
+
+	//多测试会话
+	tests    []*TestSession
+	activeID string
+	testSeq  int
+
+	//项目信息
+	projectName string
+	projectPath string
+
+	//项目修改检测快照
+	initialSnapshot []byte
+	savedSnapshot   []byte
+
+	//更新安装等内部退出时跳过保存提醒
+	skipClosePrompt bool
 }
 
 type APIResponse struct {
@@ -41,8 +57,10 @@ func NewApp() *App {
 // so we can call the runtime methods
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
-	a.hopBar = backend.NewSignalProcessor()
 	a.updateService = &backend.UpdateService{}
+	a.ensureProject()
+	a.ensureTests()
+	a.initialSnapshot, _ = a.projectSnapshot()
 }
 
 // 定义配置文件的总结构
@@ -72,6 +90,7 @@ func (a *App) InstallUpdate(path string) error {
 	if err := a.updateService.Install(path); err != nil {
 		return err
 	}
+	a.skipClosePrompt = true
 	go func() {
 		time.Sleep(1500 * time.Millisecond)
 		runtime.Quit(a.ctx)
@@ -286,6 +305,8 @@ func (a *App) SelectWaveFile(title string) (string, error) {
 }
 
 func (a *App) LoadShpbData(incPath string, transPath string) ShpbData {
+	a.ensureTests()
+
 	incData, err := os.ReadFile(incPath)
 	if err != nil {
 		return ShpbData{Message: "读取入射波文件失败: " + err.Error()}
@@ -298,6 +319,25 @@ func (a *App) LoadShpbData(incPath string, transPath string) ShpbData {
 	err = a.hopBar.ParseData(strings.TrimPrefix(string(incData), "\uFEFF"), strings.TrimPrefix(string(transData), "\uFEFF"))
 	if err != nil {
 		return ShpbData{Success: false, Message: "数据加载失败: " + err.Error()}
+	}
+
+	// 新数据需要清空之前测试的截取波形、对齐状态与计算结果
+	a.hopBar.IncWaveCrop = backend.ShpbSignal{}
+	a.hopBar.RefWaveCrop = backend.ShpbSignal{}
+	a.hopBar.TransWaveCrop = backend.ShpbSignal{}
+	a.hopBar.CropDataStartAndEnd = map[string]*backend.Range{
+		"inc":   {Start: 0, End: 0},
+		"ref":   {Start: 0, End: 0},
+		"trans": {Start: 0, End: 0},
+	}
+	a.hopBar.CalculateStartTime = 0
+	a.hopBar.Result = backend.CalculationResult{}
+
+	if s := a.activeSession(); s != nil {
+		s.IncPath = incPath
+		s.TransPath = transPath
+		s.IncFileName = filepath.Base(incPath)
+		s.TransFileName = filepath.Base(transPath)
 	}
 
 	// 应用已保存的基线偏移与高频滤波设置
@@ -393,11 +433,7 @@ func (a *App) SaveHopkinsonDetails(bar backend.HopkinsonBar) bool {
 func (a *App) updateProcessedWaves() {
 	// 处理顺序：先按通道各自的高频配置做零相位低通滤波，再做基线校准。
 	// 滤波采用零相位实现，不会引入相位滞后，因此不影响后续对齐与计算。
-	a.hopBar.IncWaveShow = backend.ApplyLowPass(a.hopBar.IncWave.DeepCopy(), a.hopBar.IncFilter)
-	a.hopBar.IncWaveShow.ApplyBaseline(a.hopBar.OffsetINC / 1000.0)
-
-	a.hopBar.TransWaveShow = backend.ApplyLowPass(a.hopBar.TransWave.DeepCopy(), a.hopBar.TransFilter)
-	a.hopBar.TransWaveShow.ApplyBaseline(a.hopBar.OffsetTRANS / 1000.0)
+	a.hopBar.UpdateProcessedWaves()
 }
 
 // SetFilterConfig 设置单个通道的高频滤波参数并立即重新处理波形
@@ -524,6 +560,7 @@ type AlignResult struct {
 
 func (a *App) TimeAlign(AlignType string) AlignResult {
 	println(AlignType)
+	a.ensureTests()
 
 	var alignedWaves []backend.ShpbSignal
 
@@ -541,10 +578,20 @@ func (a *App) TimeAlign(AlignType string) AlignResult {
 		}
 
 	}
+	if len(alignedWaves) < 4 {
+		return AlignResult{
+			Success: false,
+			Message: "对齐失败：请先截取入射、反射、透射波区间",
+		}
+	}
 
 	a.hopBar.IncWaveCrop = alignedWaves[0]
 	a.hopBar.RefWaveCrop = alignedWaves[1]
 	a.hopBar.TransWaveCrop = alignedWaves[2]
+
+	if s := a.activeSession(); s != nil {
+		s.AlignType = AlignType
+	}
 
 	return AlignResult{
 		Success: true,
@@ -554,8 +601,9 @@ func (a *App) TimeAlign(AlignType string) AlignResult {
 }
 
 func (a *App) ManulAlign(data map[string]float64) AlignResult {
+	a.ensureTests()
 	alignedWaves := a.hopBar.AlignManul(data)
-	if alignedWaves == nil {
+	if alignedWaves == nil || len(alignedWaves) < 4 {
 		return AlignResult{
 			Success: false,
 			Message: "对齐失败：未找到有效峰值",
@@ -565,6 +613,14 @@ func (a *App) ManulAlign(data map[string]float64) AlignResult {
 	a.hopBar.IncWaveCrop = alignedWaves[0]
 	a.hopBar.RefWaveCrop = alignedWaves[1]
 	a.hopBar.TransWaveCrop = alignedWaves[2]
+
+	if s := a.activeSession(); s != nil {
+		s.AlignType = "manual"
+		s.ManualOffsets = make(map[string]float64, len(data))
+		for k, v := range data {
+			s.ManualOffsets[k] = v
+		}
+	}
 
 	return AlignResult{
 		Success: true,
@@ -584,63 +640,127 @@ func (a *App) InitSignalProcessor() {
 
 func (a *App) StartCalculate(calcType string, startTime float64) backend.CalculationResult {
 	println(calcType)
+	a.ensureTests()
 	a.hopBar.CalculateStartTime = startTime
+	if s := a.activeSession(); s != nil {
+		s.CalcType = calcType
+	}
 	result := a.hopBar.Calculate(calcType)
 	return result
 }
 
-func (a *App) ExportData() string {
-	filePath, err := runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{
-		Title:           "保存实验结果",
-		DefaultFilename: "SHPB_Results.csv",
-		Filters: []runtime.FileFilter{
-			{DisplayName: "CSV Files (*.csv)", Pattern: "*.csv"},
-			{DisplayName: "Excel Files (*.xlsx)", Pattern: "*.xlsx"},
-			{DisplayName: "MatLab Files (*.mat)", Pattern: "*.mat"},
-		},
-	})
+// 导出默认项目名
+const defaultProjectName = "Hopkinson_Project"
 
-	if err != nil {
-		return "error: 对话框打开失败"
-	}
-	if filePath == "" {
-		return "cancelled" // 用户取消了
-	}
-
-	err = a.saveToFile(filePath)
-	if err != nil {
-		log.Println(err)
-		return "error: 保存文件失败"
-	}
-
-	return filePath
+// ExportResult 导出结果
+type ExportResult struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+	Path    string `json:"path"`
 }
 
-func (a *App) saveToFile(path string) error {
-	res := a.hopBar.Result
+// exportTest 参与导出的测试
+type exportTest struct {
+	Name   string
+	Result backend.CalculationResult
+}
 
-	// 检查是否有计算结果 或 裁剪波形数据
-	hasCalc := len(res.StressTime.X) > 0
-	hasCrop := len(res.IncWaveCrop.Y) > 0 || len(res.RefWaveCrop.Y) > 0 || len(res.TransWaveCrop.Y) > 0
+// hasExportData 判断测试是否有可导出的计算结果或截取波形
+func hasExportData(res backend.CalculationResult) bool {
+	return len(res.StressTime.X) > 0 ||
+		len(res.IncWaveCrop.Y) > 0 ||
+		len(res.RefWaveCrop.Y) > 0 ||
+		len(res.TransWaveCrop.Y) > 0
+}
 
-	if !hasCalc && !hasCrop {
-		return fmt.Errorf("没有可导出的数据，请先完成计算或截取波形")
+// sanitizeFileName 清理文件名中的非法字符
+func sanitizeFileName(name string) string {
+	replacer := strings.NewReplacer(
+		`\`, "_", "/", "_", ":", "_", "*", "_", "?", "_",
+		`"`, "_", "<", "_", ">", "_", "|", "_", "[", "_", "]", "_",
+	)
+	name = replacer.Replace(strings.TrimSpace(name))
+	name = strings.Trim(name, " .")
+	if name == "" {
+		name = "test"
+	}
+	return name
+}
+
+// uniqueExportFolder 在目标目录下生成不重名的项目文件夹
+func uniqueExportFolder(dir, base string) string {
+	folder := filepath.Join(dir, base)
+	if _, err := os.Stat(folder); os.IsNotExist(err) {
+		return folder
+	}
+	for i := 2; ; i++ {
+		folder = filepath.Join(dir, fmt.Sprintf("%s_%d", base, i))
+		if _, err := os.Stat(folder); os.IsNotExist(err) {
+			return folder
+		}
+	}
+}
+
+// ExportData 按项目导出全部测试结果：只选择保存位置，随后新建以项目名命名的文件夹
+func (a *App) ExportData(format string) ExportResult {
+	a.ensureProject()
+	a.ensureTests()
+
+	projectBase := sanitizeFileName(a.projectName)
+
+	format = strings.ToLower(strings.TrimSpace(format))
+	if format != "csv" && format != "xlsx" && format != "mat" {
+		return ExportResult{Message: "不支持的导出格式"}
 	}
 
-	// 获取后缀名并转为小写
-	ext := strings.ToLower(filepath.Ext(path))
-
-	// 分支处理
-	switch ext {
-	case ".csv":
-		return a.saveAsCSV(path, res)
-	case ".mat":
-		return a.saveAsMatLab(path, res)
-	case ".xlsx":
-		return a.saveAsExcel(path, res)
-	default:
-		return fmt.Errorf("不支持的文件格式")
+	dir, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{Title: "选择导出位置"})
+	if err != nil {
+		return ExportResult{Message: "对话框打开失败"}
 	}
+	if dir == "" {
+		return ExportResult{Message: "cancelled"}
+	}
+
+	tests := make([]exportTest, 0, len(a.tests))
+	for _, t := range a.tests {
+		res := t.Processor.Result
+		if hasExportData(res) {
+			tests = append(tests, exportTest{Name: t.Name, Result: res})
+		}
+	}
+	if len(tests) == 0 {
+		return ExportResult{Message: "没有可导出的数据，请先完成计算或截取波形"}
+	}
+
+	folder := uniqueExportFolder(dir, projectBase)
+	if err := os.MkdirAll(folder, 0755); err != nil {
+		log.Println(err)
+		return ExportResult{Message: "创建导出文件夹失败"}
+	}
+
+	switch format {
+	case "csv":
+		// 每个测试单独一个 CSV 文件
+		for i, t := range tests {
+			fileName := fmt.Sprintf("%02d_%s.csv", i+1, sanitizeFileName(t.Name))
+			if err := a.saveAsCSV(filepath.Join(folder, fileName), t.Result); err != nil {
+				log.Println(err)
+				return ExportResult{Message: "导出 CSV 失败"}
+			}
+		}
+	case "xlsx":
+		if err := a.saveAsExcelProject(filepath.Join(folder, projectBase+".xlsx"), tests); err != nil {
+			log.Println(err)
+			return ExportResult{Message: "导出 Excel 失败"}
+		}
+	case "mat":
+		if err := a.saveAsMatLabProject(filepath.Join(folder, projectBase+".mat"), tests); err != nil {
+			log.Println(err)
+			return ExportResult{Message: "导出 MATLAB 失败"}
+		}
+	}
+
+	return ExportResult{Success: true, Message: "导出完成", Path: folder}
 }
 
 // 保存为真正的 CSV 格式
@@ -715,22 +835,49 @@ func (a *App) saveAsCSV(path string, res backend.CalculationResult) error {
 	return nil
 }
 
-// 保存为 Excel 格式
-func (a *App) saveAsExcel(path string, res backend.CalculationResult) error {
+// excelSheetName 生成合法且不重复的工作表名（Excel 限制 31 个字符）
+func excelSheetName(index int, name string) string {
+	base := fmt.Sprintf("%02d_%s", index, sanitizeFileName(name))
+	runes := []rune(base)
+	if len(runes) > 31 {
+		runes = runes[:31]
+	}
+	return string(runes)
+}
+
+// saveAsExcelProject 保存为 Excel：一个文件多个工作表，每个测试一个工作表
+func (a *App) saveAsExcelProject(path string, tests []exportTest) error {
+	f := excelize.NewFile()
+	defer f.Close()
+
+	for i, t := range tests {
+		sheet := excelSheetName(i+1, t.Name)
+		if i == 0 {
+			if err := f.SetSheetName("Sheet1", sheet); err != nil {
+				return err
+			}
+		} else {
+			if _, err := f.NewSheet(sheet); err != nil {
+				return err
+			}
+		}
+		if err := writeExcelSheet(f, sheet, t.Result); err != nil {
+			return err
+		}
+	}
+
+	return f.SaveAs(path)
+}
+
+// writeExcelSheet 将单个测试的计算结果与截取波形写入指定工作表
+func writeExcelSheet(f *excelize.File, sheet string, res backend.CalculationResult) error {
 	if len(res.StressTime.X) > 0 && (len(res.StrainTime.X) < len(res.StressTime.X) || len(res.StrainTime.Y) < len(res.StressTime.X) || len(res.StrainRateTime.Y) < len(res.StressTime.X) || len(res.StressTime.Y) < len(res.StressTime.X) || len(res.TrueStrainTime.Y) < len(res.StressTime.X) || len(res.TrueStrainRateTime.Y) < len(res.StressTime.X) || len(res.TrueStressTime.Y) < len(res.StressTime.X)) {
 		return fmt.Errorf("inconsistent time-history data lengths")
 	}
 	if len(res.StressStrain.X) > 0 && (len(res.StressStrain.Y) < len(res.StressStrain.X) || len(res.TrueStressStrain.X) < len(res.StressStrain.X) || len(res.TrueStressStrain.Y) < len(res.StressStrain.X)) {
 		return fmt.Errorf("inconsistent stress-strain data lengths")
 	}
-	f := excelize.NewFile()
-	defer f.Close()
 
-	sheet := "Results"
-	if len(res.StressTime.X) == 0 {
-		sheet = "CroppedWaves"
-	}
-	f.SetSheetName("Sheet1", sheet)
 	sw, err := f.NewStreamWriter(sheet)
 	if err != nil {
 		return err
@@ -786,14 +933,11 @@ func (a *App) saveAsExcel(path string, res backend.CalculationResult) error {
 			return err
 		}
 	}
-	if err := sw.Flush(); err != nil {
-		return err
-	}
-
-	return f.SaveAs(path)
+	return sw.Flush()
 }
 
-func (a *App) saveAsMatLab(path string, res backend.CalculationResult) error {
+// saveAsMatLabProject 保存为 MATLAB：一个 .mat 文件内以多个变量存放各测试数据
+func (a *App) saveAsMatLabProject(path string, tests []exportTest) error {
 	file, err := os.Create(path)
 	if err != nil {
 		return err
@@ -804,6 +948,17 @@ func (a *App) saveAsMatLab(path string, res backend.CalculationResult) error {
 		return err
 	}
 
+	for i, t := range tests {
+		varName := fmt.Sprintf("test_%02d", i+1)
+		if err := writeMatlabResult(file, varName, t.Result); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeMatlabResult 将单个测试结果写为一个 MATLAB 变量
+func writeMatlabResult(file *os.File, name string, res backend.CalculationResult) error {
 	hasCalc := len(res.StressTime.X) > 0
 	timeData := res.StrainTime.X
 
@@ -840,7 +995,6 @@ func (a *App) saveAsMatLab(path string, res backend.CalculationResult) error {
 		}
 	}
 	if maxLen > 0 {
-		name := "results_and_cropped_waves"
 		if err := writeMatlabDoubleMatrix(file, name, maxLen, len(columns), matrix); err != nil {
 			return err
 		}

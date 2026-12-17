@@ -54,6 +54,15 @@ func NewSignalProcessor() *SignalProcessor {
 	}
 }
 
+// UpdateProcessedWaves 按当前的滤波与基线设置重新生成用于显示与计算的波形
+func (sp *SignalProcessor) UpdateProcessedWaves() {
+	sp.IncWaveShow = ApplyLowPass(sp.IncWave.DeepCopy(), sp.IncFilter)
+	sp.IncWaveShow.ApplyBaseline(sp.OffsetINC / 1000.0)
+
+	sp.TransWaveShow = ApplyLowPass(sp.TransWave.DeepCopy(), sp.TransFilter)
+	sp.TransWaveShow.ApplyBaseline(sp.OffsetTRANS / 1000.0)
+}
+
 // CSV 文本解析为向量
 func (sp *SignalProcessor) ParseData(incRaw string, transRaw string) error {
 	var err error
