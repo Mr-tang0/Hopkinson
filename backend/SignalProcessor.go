@@ -32,6 +32,9 @@ type SignalProcessor struct {
 	//截取起始点
 	CropDataStartAndEnd map[string]*Range
 
+	//计算起点（对齐后波形的时间坐标，<=0 表示不裁剪）
+	CalculateStartTime float64
+
 	//计算结果
 	Result CalculationResult
 }
@@ -126,7 +129,7 @@ func (sp *SignalProcessor) AlignPeak() []ShpbSignal {
 	sp.CropDataStartAndEnd["trans"].Start = startTrans - shiftTrans
 	sp.CropDataStartAndEnd["trans"].End = startTrans - shiftTrans + minLen
 
-	return []ShpbSignal{finalInc, finalRef, finalTrans}
+	return sp.calibrateAlignedWaves(finalInc, finalRef, finalTrans)
 }
 
 func (sp *SignalProcessor) AlignGB() []ShpbSignal {
@@ -203,7 +206,7 @@ func (sp *SignalProcessor) AlignGB() []ShpbSignal {
 	sp.CropDataStartAndEnd["trans"].Start = startTrans - shiftTrans
 	sp.CropDataStartAndEnd["trans"].End = startTrans - shiftTrans + minLen
 
-	return []ShpbSignal{finalInc, finalRef, finalTrans}
+	return sp.calibrateAlignedWaves(finalInc, finalRef, finalTrans)
 }
 
 func (sp *SignalProcessor) AlignTime() []ShpbSignal {
@@ -231,7 +234,7 @@ func (sp *SignalProcessor) AlignTime() []ShpbSignal {
 	sp.CropDataStartAndEnd["trans"].End = startTrans + minLen
 	sp.CropDataStartAndEnd["ref"].End = startRef + minLen
 
-	return []ShpbSignal{finalInc, finalRef, finalTrans}
+	return sp.calibrateAlignedWaves(finalInc, finalRef, finalTrans)
 }
 
 func (sp *SignalProcessor) AlignManul(data map[string]float64) []ShpbSignal {
@@ -259,7 +262,25 @@ func (sp *SignalProcessor) AlignManul(data map[string]float64) []ShpbSignal {
 	sp.CropDataStartAndEnd["trans"].End = startTrans + minLen
 	sp.CropDataStartAndEnd["ref"].End = startRef + minLen
 
-	return []ShpbSignal{finalInc, finalRef, finalTrans}
+	return sp.calibrateAlignedWaves(finalInc, finalRef, finalTrans)
+}
+
+// calibrateAlignedWaves 将新截取的电压波形转换为应变，不修改源电压波形。
+func (sp *SignalProcessor) calibrateAlignedWaves(inc, ref, trans ShpbSignal) []ShpbSignal {
+	for i := range inc.Y {
+		inc.Y[i] *= sp.Hopkinson.IncidentCoefficient
+	}
+	for i := range ref.Y {
+		ref.Y[i] *= sp.Hopkinson.IncidentCoefficient
+	}
+	for i := range trans.Y {
+		trans.Y[i] *= sp.Hopkinson.TransmittedCoefficient
+	}
+	calculatedRef := ShpbSignal{X: inc.X, Y: make([]float64, len(inc.Y))}
+	for i := range inc.Y {
+		calculatedRef.Y[i] = trans.Y[i] - inc.Y[i]
+	}
+	return []ShpbSignal{inc, ref, trans, calculatedRef}
 }
 
 type CalculationResult struct {
@@ -278,10 +299,26 @@ type CalculationResult struct {
 	TransWaveCrop ShpbSignal `json:"trans_wave_crop"` // 透射波-裁剪
 }
 
+// cropSignalFromTime 返回从指定时间点开始的波形副本（不修改源数据）
+func cropSignalFromTime(s ShpbSignal, startTime float64) ShpbSignal {
+	idx := -1
+	for i, x := range s.X {
+		if x >= startTime {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 || idx >= len(s.X) || idx >= len(s.Y) {
+		return ShpbSignal{X: []float64{}, Y: []float64{}}
+	}
+	return ShpbSignal{X: s.X[idx:], Y: s.Y[idx:]}
+}
+
 // Calculate 按 MATLAB(PHop) 版本的核心算法计算
-//   σ = E·(A_bar/A_sample)·ε_t
-//   ε̇ = 2C0/L·(ε_i-ε_t)   (双波法)
-//   ε = Σ dt·ε̇            (右端点欧拉积分)
+//
+//	σ = E·(A_bar/A_sample)·ε_t
+//	ε̇ = 2C0/L·(ε_i-ε_t)   (双波法)
+//	ε = Σ dt·ε̇            (右端点欧拉积分)
 func (sp *SignalProcessor) Calculate(calculationType string) CalculationResult {
 	compression := 1.0
 	if sp.Hopkinson.Mode == "compression" {
@@ -292,6 +329,16 @@ func (sp *SignalProcessor) Calculate(calculationType string) CalculationResult {
 	wInc := sp.IncWaveCrop
 	wRef := sp.RefWaveCrop
 	wTrans := sp.TransWaveCrop
+
+	// 若指定了计算起点，则从该时间点开始裁剪后再计算（不修改缓存的原始对齐波形）
+	if sp.CalculateStartTime > 0 {
+		wInc = cropSignalFromTime(wInc, sp.CalculateStartTime)
+		wRef = cropSignalFromTime(wRef, sp.CalculateStartTime)
+		wTrans = cropSignalFromTime(wTrans, sp.CalculateStartTime)
+		if len(wInc.Y) == 0 || len(wRef.Y) == 0 || len(wTrans.Y) == 0 {
+			return CalculationResult{}
+		}
+	}
 
 	// 三路波形长度可能不完全一致，取最短长度避免越界
 	n := len(wInc.Y)
@@ -311,19 +358,16 @@ func (sp *SignalProcessor) Calculate(calculationType string) CalculationResult {
 		dt = wInc.X[1] - wInc.X[0]
 	}
 
-	// 标定系数已包含桥路/增益等全部硬件因素，这里直接乘电压得到应变，
-	// 与 MATLAB 的 stc1/stc2 用法一致，不再按桥型做二次除法。
-	incidentCoeff := sp.Hopkinson.IncidentCoefficient
-	transmittedCoeff := sp.Hopkinson.TransmittedCoefficient
+	// 对齐后的波形已完成标定，这里仅按拉伸/压缩模式调整符号。
 
 	strainInc := make([]float64, n)
 	strainRef := make([]float64, n)
 	strainTrans := make([]float64, n)
 
 	for i := 0; i < n; i++ {
-		strainInc[i] = wInc.Y[i] * incidentCoeff * compression
-		strainRef[i] = wRef.Y[i] * incidentCoeff * compression
-		strainTrans[i] = wTrans.Y[i] * transmittedCoeff * compression
+		strainInc[i] = wInc.Y[i] * compression
+		strainRef[i] = wRef.Y[i] * compression
+		strainTrans[i] = wTrans.Y[i] * compression
 	}
 
 	// 色散修正必须在应变换算完成之后进行
@@ -381,18 +425,32 @@ func (sp *SignalProcessor) Calculate(calculationType string) CalculationResult {
 	// 工程应变：MATLAB 使用右端点欧拉积分
 	engStrain := CumulativeEuler(engStrainRate, dt)
 
-	// 真应力/真应变：MATLAB 由未平滑的工程量计算
+	// 真应力/真应变：按杆模式换算
+	//	拉伸：ε_true = ln(1+ε)，σ_true = σ·(1+ε)，ε̇_true = ε̇/(1+ε)
+	//	压缩：ε_true = -ln(1-ε)，σ_true = σ/(1-ε)，ε̇_true = ε̇/(1-ε)
 	trueStrain := make([]float64, n)
 	trueStrainRate := make([]float64, n)
 	trueStressMpa := make([]float64, n)
-	for i := 0; i < n; i++ {
-		ratio := 1.0 + engStrain[i]
-		if ratio < 1e-6 {
-			ratio = 1e-6
+	if sp.Hopkinson.Mode == "compression" {
+		for i := 0; i < n; i++ {
+			ratio := 1.0 - engStrain[i]
+			if ratio < 1e-6 {
+				ratio = 1e-6
+			}
+			trueStrain[i] = -math.Log(ratio)
+			trueStressMpa[i] = engStressMpa[i] / ratio
+			trueStrainRate[i] = engStrainRate[i] / ratio
 		}
-		trueStrain[i] = math.Log(ratio)
-		trueStressMpa[i] = engStressMpa[i] * ratio
-		trueStrainRate[i] = engStrainRate[i] / ratio
+	} else {
+		for i := 0; i < n; i++ {
+			ratio := 1.0 + engStrain[i]
+			if ratio < 1e-6 {
+				ratio = 1e-6
+			}
+			trueStrain[i] = math.Log(ratio)
+			trueStressMpa[i] = engStressMpa[i] * ratio
+			trueStrainRate[i] = engStrainRate[i] / ratio
+		}
 	}
 
 	// 结果平滑：对应 MATLAB 的 smooth(x, n/spanfactor, 'sgolay')，

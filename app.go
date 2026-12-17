@@ -257,8 +257,21 @@ type ShpbData struct {
 	Success   bool               `json:"success"`
 }
 
-func (a *App) LoadShpbData(incData string, transData string) ShpbData {
-	err := a.hopBar.ParseData(incData, transData)
+func (a *App) SelectWaveFile(title string) (string, error) {
+	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{Title: title})
+}
+
+func (a *App) LoadShpbData(incPath string, transPath string) ShpbData {
+	incData, err := os.ReadFile(incPath)
+	if err != nil {
+		return ShpbData{Message: "读取入射波文件失败: " + err.Error()}
+	}
+	transData, err := os.ReadFile(transPath)
+	if err != nil {
+		return ShpbData{Message: "读取透射波文件失败: " + err.Error()}
+	}
+
+	err = a.hopBar.ParseData(strings.TrimPrefix(string(incData), "\uFEFF"), strings.TrimPrefix(string(transData), "\uFEFF"))
 	if err != nil {
 		return ShpbData{Success: false, Message: "数据加载失败: " + err.Error()}
 	}
@@ -354,15 +367,13 @@ func (a *App) SaveHopkinsonDetails(bar backend.HopkinsonBar) bool {
 
 // 基线校准
 func (a *App) updateProcessedWaves() {
-	// 先做基线校准，再按通道各自的高频滤波配置做零相位低通滤波。
+	// 处理顺序：先按通道各自的高频配置做零相位低通滤波，再做基线校准。
 	// 滤波采用零相位实现，不会引入相位滞后，因此不影响后续对齐与计算。
-	a.hopBar.IncWaveShow = a.hopBar.IncWave.DeepCopy()
+	a.hopBar.IncWaveShow = backend.ApplyLowPass(a.hopBar.IncWave.DeepCopy(), a.hopBar.IncFilter)
 	a.hopBar.IncWaveShow.ApplyBaseline(a.hopBar.OffsetINC / 1000.0)
-	a.hopBar.IncWaveShow = backend.ApplyLowPass(a.hopBar.IncWaveShow, a.hopBar.IncFilter)
 
-	a.hopBar.TransWaveShow = a.hopBar.TransWave.DeepCopy()
+	a.hopBar.TransWaveShow = backend.ApplyLowPass(a.hopBar.TransWave.DeepCopy(), a.hopBar.TransFilter)
 	a.hopBar.TransWaveShow.ApplyBaseline(a.hopBar.OffsetTRANS / 1000.0)
-	a.hopBar.TransWaveShow = backend.ApplyLowPass(a.hopBar.TransWaveShow, a.hopBar.TransFilter)
 }
 
 // SetFilterConfig 设置单个通道的高频滤波参数并立即重新处理波形
@@ -427,10 +438,63 @@ func (a *App) BaselineCorrection(data map[string]float64) BaselineData {
 	return BaselineData{}
 }
 
+// AutoBaselineResult 自动基线调整结果（两路波形同时返回）
+type AutoBaselineResult struct {
+	IncWave     backend.ShpbSignal `json:"IncWave"`
+	TransWave   backend.ShpbSignal `json:"TransWave"`
+	IncOffset   float64            `json:"IncOffset"`
+	TransOffset float64            `json:"TransOffset"`
+	Message     string             `json:"Message"`
+	Success     bool               `json:"Success"`
+}
+
+// meanOfFirstN 计算前 n 个采样点的平均值
+func meanOfFirstN(values []float64, n int) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	if n > len(values) {
+		n = len(values)
+	}
+	sum := 0.0
+	for i := 0; i < n; i++ {
+		sum += values[i]
+	}
+	return sum / float64(n)
+}
+
+// AutoBaselineCorrection 取两路曲线前 100 个点的均值作为基线并扣除
+func (a *App) AutoBaselineCorrection() AutoBaselineResult {
+	if a.hopBar == nil {
+		return AutoBaselineResult{Message: "信号处理器未初始化", Success: false}
+	}
+	if len(a.hopBar.IncWaveShow.Y) == 0 || len(a.hopBar.TransWaveShow.Y) == 0 {
+		return AutoBaselineResult{Message: "请先加载波形数据", Success: false}
+	}
+
+	const sampleCount = 100
+	incMean := meanOfFirstN(a.hopBar.IncWaveShow.Y, sampleCount)
+	transMean := meanOfFirstN(a.hopBar.TransWaveShow.Y, sampleCount)
+
+	// 偏移量的单位是 mV，波形数据单位是 V
+	a.hopBar.OffsetINC += incMean * 1000.0
+	a.hopBar.OffsetTRANS += transMean * 1000.0
+	a.updateProcessedWaves()
+
+	return AutoBaselineResult{
+		IncWave:     a.hopBar.IncWaveShow,
+		TransWave:   a.hopBar.TransWaveShow,
+		IncOffset:   a.hopBar.OffsetINC,
+		TransOffset: a.hopBar.OffsetTRANS,
+		Message:     "自动基线调整完成",
+		Success:     true,
+	}
+}
+
 // 时域对齐
 type AlignResult struct {
 	Success bool                 `json:"Success"`
-	Waves   []backend.ShpbSignal `json:"Waves"` // 顺序：0-入射, 1-反射, 2-透射
+	Waves   []backend.ShpbSignal `json:"Waves"` // 顺序：0-入射, 1-反射, 2-透射, 3-计算反射波
 	Message string               `json:"Message"`
 }
 
@@ -494,8 +558,9 @@ func (a *App) InitSignalProcessor() {
 
 }
 
-func (a *App) StartCalculate(calcType string) backend.CalculationResult {
+func (a *App) StartCalculate(calcType string, startTime float64) backend.CalculationResult {
 	println(calcType)
+	a.hopBar.CalculateStartTime = startTime
 	result := a.hopBar.Calculate(calcType)
 	return result
 }

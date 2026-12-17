@@ -174,31 +174,48 @@ const handleSave = async () => {
 </script>
 
 <style scoped>
-/* 样式与 HopkinsonModal 保持高度一致 */
+/* 深靛蓝标题条 + 浅蓝灰表单区 */
 .sample-form-container {
-  background: white;
-  padding: 30px;
-  border-radius: 12px;
-  width: 500px;
-  max-width: 90vw;
-  box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1);
+  width: 520px;
+  max-width: 92vw;
+  max-height: 90vh;
+  box-sizing: border-box;
+  overflow-y: auto;
   flex-shrink: 0;
+  background: #ffffff;
+  border: 1px solid #d9e2f1;
+  border-radius: 8px;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.28);
+  color: #1e2740;
+  text-align: left;
 }
 
 .sample-form-header {
-  margin-bottom: 20px;
-  border-bottom: 1px solid #f1f5f9;
-  padding-bottom: 10px;
+  margin: 0 0 16px;
+  padding: 14px 22px 13px;
+  background: linear-gradient(135deg, #4e69b5, #4facfe);
 }
 
 .sample-form-header h2 {
   margin: 0;
-  color: #1e293b;
-  font-size: 1.4rem;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: #ffffff;
+}
+
+.sample-form-header p {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.82);
+}
+
+#sampleForm {
+  padding: 0 22px 18px;
 }
 
 .sample-form-group {
-  margin-bottom: 15px;
+  margin-bottom: 12px;
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -206,52 +223,112 @@ const handleSave = async () => {
 
 .sample-form-row {
   display: flex;
-  gap: 20px;
+  gap: 14px;
 }
 
 .sample-form-row .sample-form-group {
   flex: 1;
+  min-width: 0;
 }
 
 label {
-  font-weight: 600;
-  color: #475569;
-  font-size: 0.9rem;
+  font-size: 12px;
+  font-weight: 500;
+  color: #4d5b78;
 }
 
 input, select {
-  padding: 10px;
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
-  font-size: 1rem;
-  min-width: 0;
   width: 100%;
+  min-width: 0;
   box-sizing: border-box;
+  padding: 7px 9px;
+  font-family: inherit;
+  font-size: 12.5px;
+  color: #1e2740;
+  background-color: #ffffff;
+  border: 1px solid #cfdaea;
+  border-radius: 4px;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+select {
+  padding-right: 26px;
+  background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 20 20'%3e%3cpath stroke='%238b98b4' stroke-linecap='round' stroke-linejoin='round' stroke-width='1.6' d='M6 8l4 4 4-4'/%3e%3c/svg%3e");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 13px 13px;
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+}
+
+input:hover, select:hover {
+  border-color: #b3c5de;
+}
+
+input:focus, select:focus {
+  outline: none;
+  border-color: #2f8fe0;
+  box-shadow: 0 0 0 3px rgba(79, 172, 254, 0.18);
 }
 
 .info-tag {
-  background: #f1f5f9;
-  padding: 12px;
-  border-radius: 6px;
-  font-size: 0.85rem;
-  color: #475569;
-  margin: 10px 0 20px 0;
+  margin: 4px 0 18px;
+  padding: 8px 10px;
+  font-size: 12px;
+  color: #4d5b78;
+  background: #eef4fe;
+  border-left: 3px solid #4facfe;
+  border-radius: 0 3px 3px 0;
+}
+
+.info-tag strong {
+  font-family: Consolas, "SFMono-Regular", monospace;
+  color: #1e2740;
 }
 
 .sample-button-group {
   display: flex;
   justify-content: flex-end;
-  gap: 12px;
+  gap: 8px;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid #e7edf7;
 }
 
 .btn {
-  padding: 10px 24px;
-  border-radius: 6px;
+  padding: 7px 18px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid transparent;
+  border-radius: 4px;
   cursor: pointer;
-  font-weight: 500;
-  border: none;
+  transition: background 0.15s, border-color 0.15s, color 0.15s, box-shadow 0.15s;
 }
 
-.btn-save { background-color: #3b82f6; color: white; }
-.btn-cancel { background-color: #f1f5f9; color: #475569; }
+.btn-save {
+  background: linear-gradient(135deg, #4e69b5, #4facfe);
+  border-color: transparent;
+  color: #ffffff;
+  box-shadow: 0 2px 8px rgba(78, 105, 181, 0.28);
+}
+
+.btn-save:hover {
+  background: linear-gradient(135deg, #3f579c, #2f8fe0);
+  box-shadow: 0 4px 12px rgba(78, 105, 181, 0.34);
+}
+
+.btn-cancel {
+  background: #ffffff;
+  border-color: #cfdaea;
+  color: #4d5b78;
+}
+
+.btn-cancel:hover {
+  background: #f2f7fe;
+  border-color: #b3c5de;
+  color: #4e69b5;
+}
 </style>

@@ -5,18 +5,18 @@
       <p>请输入杆详细信息, 带*号为必填项</p>
     </div>
 
-    <form id="hopkinsonForm" @submit.prevent>
+    <form id="hopkinsonForm" ref="formRef" @submit.prevent>
       <div class="sample-form-group">
         <label for="hopkinsonType">杆型号*</label>
-        <select id="hopkinsonType" v-model="selectedKey" @change="handleModelChange" required>
+        <select id="hopkinsonType" v-model="selectedKey" @change="handleModelChange" :disabled="savingPreset" required>
           <option v-for="(item, key) in hopkinsonList" :key="key" :value="key">{{ key }}</option>
           <option value="Custom">自定义型号</option>
         </select>
       </div>
 
       <div class="sample-form-group" v-if="selectedKey === 'Custom'">
-        <label for="newName" style="color: #3b82f6;">新配置名称*</label>
-        <input type="text" id="newName" v-model="newName" placeholder="保存为新记录的名称" required>
+        <label for="newName" style="color: #4facfe;">新配置名称*</label>
+        <input type="text" id="newName" v-model="newName" :disabled="savingPreset" placeholder="保存为新记录的名称" required>
       </div>
 
       <div class="sample-form-group">
@@ -29,7 +29,7 @@
 
       <div class="sample-form-group">
         <label for="rodMaterial">杆材质</label>
-        <input type="text" id="rodMaterial" v-model="form.Material" :disabled="!isEditable" placeholder="请输入杆材质" required>
+        <input type="text" id="rodMaterial" v-model="form.Material" :disabled="!isEditable" placeholder="请输入杆材质">
       </div>
 
       <div class="sample-form-row">
@@ -98,10 +98,13 @@
       </div>
 
       <div class="sample-button-group">
-        <button v-if="selectedKey === 'Custom'" type="button" class="btn btn-save" style="background-color: #10b981;" @click="handleFileSave">保存为预设</button>
-        <button v-if="selectedKey !== 'Custom'" type="button" class="btn btn-delete" @click="handleDelete">删除预设</button>
-        <button type="button" class="btn btn-save" @click="handleSave">确定应用</button>
-        <button type="button" class="btn btn-cancel" @click="$emit('close')">取消</button>
+        <button v-if="selectedKey === 'Custom' || editingPreset" type="button" class="btn btn-save" style="background-image: linear-gradient(135deg, #2f9e6a, #41b883); border-color: transparent;" :disabled="savingPreset" @click="handleFileSave">{{ editingPreset ? '保存修改' : '保存为预设' }}</button>
+        <template v-if="!editingPreset && selectedKey !== 'Custom'">
+          <button type="button" class="btn btn-cancel" @click="editingPreset = true">编辑预设</button>
+          <button type="button" class="btn btn-delete" @click="handleDelete">删除预设</button>
+        </template>
+        <button v-if="!editingPreset" type="button" class="btn btn-save" :disabled="savingPreset" @click="handleSave">确定应用</button>
+        <button type="button" class="btn btn-cancel" :disabled="savingPreset" @click="handleCancel">{{ editingPreset ? '取消编辑' : '取消' }}</button>
       </div>
     </form>
   </div>
@@ -118,6 +121,9 @@ const emit = defineEmits(['close', 'save']);
 const hopkinsonList = ref({}); // 存储配置文件的记录
 const selectedKey = ref('Custom'); // 下拉框选中的 key
 const newName = ref(''); // 自定义模式下的新 Key 名称
+const formRef = ref(null);
+const editingPreset = ref(false);
+const savingPreset = ref(false);
 
 const defaultForm = {
   Type: 'Custom',
@@ -144,7 +150,7 @@ const hasDispersion = computed({
 });
 
 // 计算属性：控制输入框是否可编辑
-const isEditable = computed(() => selectedKey.value === 'Custom');
+const isEditable = computed(() => !savingPreset.value && (selectedKey.value === 'Custom' || editingPreset.value));
 
 // 挂载时加载配置文件
 onMounted(async () => {
@@ -168,10 +174,9 @@ const resetForm = () => {
   Object.assign(form, defaultForm);
 };
 
-const cloneForm = () => ({ ...form });
-
 // 型号切换逻辑
 const handleModelChange = () => {
+  editingPreset.value = false;
   if (selectedKey.value === 'Custom') {
     resetForm();
   } else {
@@ -192,23 +197,43 @@ const handleModelChange = () => {
   }
 };
 
+const handleCancel = () => {
+  if (editingPreset.value) {
+    handleModelChange();
+  } else {
+    emit('close');
+  }
+};
+
 // 物理保存到 JSON 文件
 const handleFileSave = async () => {
-  if (!newName.value) {
-    if (notify) notify("请输入新配置的名称", "warning");
+  const isUpdate = editingPreset.value;
+  const name = isUpdate ? selectedKey.value : newName.value.trim();
+  if (!name) {
+    notify?.('请输入新配置的名称', 'warning');
     return;
   }
+  if (!isUpdate && (name === 'Custom' || Object.hasOwn(hopkinsonList.value, name))) {
+    notify?.('该名称不可用，请输入其他名称', 'warning');
+    return;
+  }
+  if (isUpdate && !formRef.value.reportValidity()) return;
+
+  const preset = { ...form, Type: name };
+  savingPreset.value = true;
   try {
-    const success = await SaveBarConfig(newName.value, cloneForm());
-    if (success) {
-      if (notify) notify("配置已保存到本地文件", "success");
-      // 更新本地列表，切换选中项
-      hopkinsonList.value[newName.value] = { ...form };
-      selectedKey.value = newName.value;
-      handleModelChange();
+    if (!(await SaveBarConfig(name, preset))) {
+      notify?.('配置保存失败', 'error');
+      return;
     }
+    hopkinsonList.value[name] = preset;
+    selectedKey.value = name;
+    handleModelChange();
+    notify?.(isUpdate ? '预设修改已保存' : '配置已保存到本地文件', 'success');
   } catch (err) {
-    if (notify) notify("保存失败: " + err, "error");
+    notify?.('保存失败: ' + err, 'error');
+  } finally {
+    savingPreset.value = false;
   }
 };
 
@@ -248,24 +273,113 @@ const handleSave = async () => {
 </script>
 
 <style scoped>
-/* 原有样式全部保留 */
+/* 深靛蓝标题条 + 浅蓝灰表单区 */
 .sample-form-container {
-  background: white;
-  padding: 25px;
-  border-radius: 12px;
   width: 520px;
-  max-width: 95vw;
+  max-width: 92vw;
   max-height: 90vh;
+  box-sizing: border-box;
   overflow-y: auto;
-  box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1);
+  background: #ffffff;
+  border: 1px solid #d9e2f1;
+  border-radius: 8px;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.28);
+  color: #1e2740;
+  text-align: left;
 }
 
+.sample-form-header {
+  margin: 0 0 16px;
+  padding: 14px 22px 13px;
+  background: linear-gradient(135deg, #4e69b5, #4facfe);
+}
+
+.sample-form-header h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: #ffffff;
+}
+
+.sample-form-header p {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.82);
+}
+
+#hopkinsonForm {
+  padding: 0 22px 18px;
+}
+
+.sample-form-group {
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.sample-form-row {
+  display: flex;
+  gap: 14px;
+}
+
+.sample-form-row .sample-form-group {
+  flex: 1;
+  min-width: 0;
+}
+
+.sample-form-grid {
+  display: flex;
+  flex-direction: column;
+}
+
+label {
+  font-size: 12px;
+  font-weight: 500;
+  color: #4d5b78;
+}
+
+input, select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 7px 9px;
+  font-family: inherit;
+  font-size: 12.5px;
+  color: #1e2740;
+  background-color: #ffffff;
+  border: 1px solid #cfdaea;
+  border-radius: 4px;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+select {
+  padding-right: 26px;
+  background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 20 20'%3e%3cpath stroke='%238b98b4' stroke-linecap='round' stroke-linejoin='round' stroke-width='1.6' d='M6 8l4 4 4-4'/%3e%3c/svg%3e");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 13px 13px;
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+}
+
+input:hover, select:hover {
+  border-color: #b3c5de;
+}
+
+input:focus, select:focus {
+  outline: none;
+  border-color: #2f8fe0;
+  box-shadow: 0 0 0 3px rgba(79, 172, 254, 0.18);
+}
 
 input:disabled, select:disabled {
-  background-color: #f8fafc;
-  color: #94a3b8;
+  background-color: #f3f7fd;
+  color: #9aa4b2;
   cursor: not-allowed;
-  border-color: #e2e8f0;
+  border-color: #e2eaf6;
 }
 
 /* 拨动开关 */
@@ -277,62 +391,107 @@ input:disabled, select:disabled {
   padding: 8px 0;
   cursor: pointer;
 }
+
 .switch-label {
-  font-weight: 600;
-  color: #475569;
-  font-size: 0.85rem;
+  font-weight: 500;
+  color: #4d5b78;
+  font-size: 12px;
 }
+
 .switch-input {
   display: none;
 }
+
 .switch-slider {
   position: relative;
-  width: 46px;
-  height: 26px;
-  background-color: #cbd5e1;
-  border-radius: 13px;
+  width: 38px;
+  height: 20px;
+  background-color: #c9d5e8;
+  border-radius: 10px;
   transition: background-color 0.2s;
   flex-shrink: 0;
 }
+
 .switch-slider::before {
   content: '';
   position: absolute;
-  top: 3px;
-  left: 3px;
-  width: 20px;
-  height: 20px;
-  background-color: #fff;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  background-color: #ffffff;
   border-radius: 50%;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.25);
   transition: transform 0.2s;
 }
+
 .switch-input:checked + .switch-slider {
-  background-color: #3b82f6;
+  background-color: #4facfe;
 }
+
 .switch-input:checked + .switch-slider::before {
-  transform: translateX(20px);
+  transform: translateX(18px);
 }
+
 .switch-input:disabled + .switch-slider {
   opacity: 0.5;
   cursor: not-allowed;
 }
 
-/* 其他样式保持原样... */
-.sample-form-header { margin-bottom: 20px; border-bottom: 1px solid #f1f5f9; padding-bottom: 10px; }
-.sample-form-header h2 { margin: 0; color: #1e293b; font-size: 1.4rem; }
-.sample-form-header p { color: #64748b; font-size: 0.85rem; margin: 5px 0 0; }
-.sample-form-group { margin-bottom: 15px; display: flex; flex-direction: column; gap: 4px; }
-.sample-form-row { display: flex; gap: 15px; }
-.sample-form-row .sample-form-group { flex: 1; }
-label { font-weight: 600; color: #475569; font-size: 0.85rem; }
-input, select { padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.95rem; transition: all 0.2s; background-color: #fff; }
-input:focus, select:focus { outline: none; border-color: #3b82f6; box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1); }
-.sample-button-group { display: flex; justify-content: flex-end; gap: 12px; margin-top: 20px; padding-top: 15px; border-top: 1px solid #f1f5f9; }
-.btn { padding: 10px 24px; border-radius: 6px; cursor: pointer; font-weight: 500; border: none; font-size: 0.95rem; }
-.btn-save { background-color: #3b82f6; color: white; }
-.btn-save:hover { background-color: #2563eb; }
-.btn-delete { background-color: #ef4444; color: white; }
-.btn-delete:hover { background-color: #dc2626; }
-.btn-cancel { background-color: #f1f5f9; color: #475569; }
-.btn-cancel:hover { background-color: #e2e8f0; }
+.sample-button-group {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid #e7edf7;
+}
+
+.btn {
+  padding: 7px 16px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s, box-shadow 0.15s;
+}
+
+.btn-save {
+  background: linear-gradient(135deg, #4e69b5, #4facfe);
+  border-color: transparent;
+  color: #ffffff;
+  box-shadow: 0 2px 8px rgba(78, 105, 181, 0.28);
+}
+
+.btn-save:hover {
+  background: linear-gradient(135deg, #3f579c, #2f8fe0);
+  box-shadow: 0 4px 12px rgba(78, 105, 181, 0.34);
+}
+
+.btn-delete {
+  background-color: #ffffff;
+  border-color: #e2b4b4;
+  color: #b42318;
+}
+
+.btn-delete:hover {
+  background-color: #fdf2f2;
+  border-color: #d99b9b;
+}
+
+.btn-cancel {
+  background-color: #ffffff;
+  border-color: #cfdaea;
+  color: #4d5b78;
+}
+
+.btn-cancel:hover {
+  background-color: #f2f7fe;
+  border-color: #b3c5de;
+  color: #4e69b5;
+}
 </style>

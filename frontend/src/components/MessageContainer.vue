@@ -36,7 +36,7 @@ const addMessage = (content, type = 'info', duration = 3000) => {
 
 // 图标映射
 const getIcon = (type) => {
-  const icons = { success: '✅', error: '❌', warning: '⚠️', info: 'ℹ️' }
+  const icons = { success: '●', error: '●', warning: '●', info: '●' }
   return icons[type] || icons.info
 }
 
@@ -47,37 +47,65 @@ defineExpose({ addMessage })
 <style scoped>
 .message-manager {
   position: fixed;
-  top: 50px;
+  top: 58px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 9999;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   pointer-events: none;
 }
 
 .msg-box {
   pointer-events: auto;
-  min-width: 280px;
-  padding: 10px 16px;
-  background: #2c3e50;
-  color: white;
-  border-radius: 4px;
-  box-shadow: 0 4px 12px rgba(0,0,0,0.3);
   display: flex;
   align-items: center;
-  border-left: 4px solid #95a5a6;
+  gap: 8px;
+  min-width: 260px;
+  max-width: 520px;
+  padding: 9px 14px;
+  box-sizing: border-box;
+  background: #232c49;
+  color: #e6ecf9;
+  border: 1px solid #39426b;
+  border-left: 3px solid #4facfe;
+  border-radius: 4px;
+  box-shadow: 0 8px 22px rgba(23, 31, 56, 0.35);
+  font-weight: 500;
 }
 
 /* 不同类型颜色 */
-.msg-box.success { border-left-color: #27ae60; }
-.msg-box.error { border-left-color: #e74c3c; }
-.msg-box.warning { border-left-color: #f1c40f; }
+.msg-box.success {
+  border-left-color: #41b883;
+  box-shadow: 0 8px 22px rgba(23, 31, 56, 0.35), 0 0 10px rgba(65, 184, 131, 0.25);
+}
+.msg-box.error {
+  border-left-color: #ff6b6b;
+  box-shadow: 0 8px 22px rgba(23, 31, 56, 0.35), 0 0 10px rgba(255, 107, 107, 0.25);
+}
+.msg-box.warning {
+  border-left-color: #f6c343;
+  box-shadow: 0 8px 22px rgba(23, 31, 56, 0.35), 0 0 10px rgba(246, 195, 67, 0.25);
+}
 
-.msg-icon { margin-right: 10px; }
-.msg-text { font-size: 14px; }
+.msg-icon {
+  flex-shrink: 0;
+  font-size: 9px;
+  line-height: 1;
+  color: #4facfe;
+}
+
+.msg-box.success .msg-icon { color: #41b883; }
+.msg-box.error .msg-icon { color: #ff6b6b; }
+.msg-box.warning .msg-icon { color: #f6c343; }
+
+.msg-text {
+  font-size: 12.5px;
+  line-height: 1.5;
+  text-align: left;
+}
 
 /* 动画效果 */
 .msg-list-enter-active, .msg-list-leave-active {
