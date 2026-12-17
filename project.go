@@ -332,38 +332,33 @@ func (a *App) hasUnsavedChanges() bool {
 	return !bytes.Equal(current, a.savedSnapshot)
 }
 
-// beforeClose 关闭软件前提醒保存未保存的项目改动
+// beforeClose 关闭软件前检查未保存的项目改动
+// 返回值 true 表示阻止关闭；存在未保存修改时通知前端弹出自定义确认框
 func (a *App) beforeClose(ctx context.Context) bool {
 	if a.skipClosePrompt {
-		return true
-	}
-	if !a.hasUnsavedChanges() {
-		return true
-	}
-	selection, err := runtime.MessageDialog(ctx, runtime.MessageDialogOptions{
-		Type:          runtime.QuestionDialog,
-		Title:         "保存项目",
-		Message:       "当前项目有未保存的修改，是否保存后退出？",
-		Buttons:       []string{"保存并退出", "不保存", "取消"},
-		DefaultButton: "保存并退出",
-		CancelButton:  "取消",
-	})
-	if err != nil {
-		log.Println(err)
-		return true
-	}
-	switch selection {
-	case "保存并退出":
-		result := a.SaveProject()
-		if result == "cancelled" || strings.HasPrefix(result, "error") {
-			return false
-		}
-		return true
-	case "不保存":
-		return true
-	default:
 		return false
 	}
+	if !a.hasUnsavedChanges() {
+		return false
+	}
+	if a.closePrompting {
+		return true
+	}
+	a.closePrompting = true
+	runtime.EventsEmit(ctx, "app:request-close")
+	return true
+}
+
+// CancelClose 前端选择取消关闭时解除关闭请求状态
+func (a *App) CancelClose() {
+	a.closePrompting = false
+}
+
+// QuitApp 前端确认后强制退出软件
+func (a *App) QuitApp() {
+	a.closePrompting = false
+	a.skipClosePrompt = true
+	runtime.Quit(a.ctx)
 }
 
 // OpenProject 打开项目文件并恢复所有测试

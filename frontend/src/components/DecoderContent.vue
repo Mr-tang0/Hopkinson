@@ -28,7 +28,9 @@ import {
   SaveProject,
   OpenProject,
   GetProjectInfo,
-  RenameProject
+  RenameProject,
+  QuitApp,
+  CancelClose
 } from '../../wailsjs/go/main/App';
 
 import { EventsOn } from '../../wailsjs/runtime/runtime';
@@ -59,6 +61,9 @@ const confirmState = reactive({
   danger: false,
 });
 let confirmResolver = null;
+
+// 关闭确认弹窗（保存并退出 / 不保存 / 取消）
+const closeState = reactive({ visible: false, saving: false });
 
 const showConfirm = (options = {}) => new Promise((resolve) => {
   if (confirmResolver) {
@@ -970,6 +975,46 @@ const saveProject = async () => {
   }
 };
 
+// 后端收到关闭请求（存在未保存修改）时弹出自定义确认框
+const handleCloseRequest = () => {
+  closeState.saving = false;
+  closeState.visible = true;
+};
+
+// 关闭确认：save 保存并退出 / discard 不保存退出 / cancel 取消关闭
+const resolveClose = async (action) => {
+  if (closeState.saving) return;
+  if (action === 'save') {
+    closeState.saving = true;
+    try {
+      const result = await SaveProject();
+      if (result === 'cancelled') {
+        closeState.saving = false;
+        closeState.visible = false;
+        await CancelClose();
+        return;
+      }
+      if (result.startsWith('error')) {
+        closeState.saving = false;
+        notify(result, 'error');
+        return;
+      }
+      closeState.visible = false;
+      await QuitApp();
+    } catch (err) {
+      closeState.saving = false;
+      notify('保存项目异常', 'error');
+    }
+    return;
+  }
+  closeState.visible = false;
+  if (action === 'discard') {
+    await QuitApp();
+  } else {
+    await CancelClose();
+  }
+};
+
 // 打开项目：恢复全部测试
 const openProject = async () => {
   try {
@@ -1252,6 +1297,7 @@ const downloadTotal = ref(0);
 const installerPath = ref('');
 const cancelRequested = ref(false);
 let offUpdateProgress = null;
+let offCloseRequest = null;
 
 const formatBytes = (bytes) => {
   if (!bytes || bytes <= 0) return '0 B';
@@ -1340,6 +1386,7 @@ onMounted(async () => {
     downloadTotal.value = p.total || 0;
     downloadPercent.value = typeof p.percent === 'number' && p.percent >= 0 ? Math.min(p.percent, 100) : 0;
   });
+  offCloseRequest = EventsOn('app:request-close', handleCloseRequest);
   InitSignalProcessor();
   await refreshTests();
   await loadProjectInfo();
@@ -1348,6 +1395,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   if (offUpdateProgress) offUpdateProgress();
+  if (offCloseRequest) offCloseRequest();
 });
 
 // 消息通知
@@ -1769,6 +1817,22 @@ provide('globalNotify', notify);
             :class="confirmState.danger ? 'btn-danger' : 'btn-primary'"
             @click="resolveConfirm(true)"
           >{{ confirmState.confirmText }}</button>
+        </div>
+      </div>
+    </div>
+  </Transition>
+
+  <Transition name="fade">
+    <div v-if="closeState.visible" class="modal-overlay confirm-overlay" @click.self="resolveClose('cancel')">
+      <div class="modal-content confirm-modal">
+        <h3>保存项目</h3>
+        <p class="confirm-message">当前项目有未保存的修改，是否保存后退出？</p>
+        <div class="modal-footer close-actions">
+          <button class="btn btn-outline" :disabled="closeState.saving" @click="resolveClose('cancel')">取消</button>
+          <button class="btn btn-outline" :disabled="closeState.saving" @click="resolveClose('discard')">不保存</button>
+          <button class="btn btn-primary" :disabled="closeState.saving" @click="resolveClose('save')">
+            {{ closeState.saving ? '保存中…' : '保存并退出' }}
+          </button>
         </div>
       </div>
     </div>

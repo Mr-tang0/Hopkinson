@@ -41,6 +41,9 @@ type App struct {
 
 	//更新安装等内部退出时跳过保存提醒
 	skipClosePrompt bool
+
+	//关闭确认弹窗已发给前端，避免重复弹出
+	closePrompting bool
 }
 
 type APIResponse struct {
