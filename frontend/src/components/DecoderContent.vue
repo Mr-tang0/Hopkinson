@@ -1,5 +1,5 @@
 <script setup>
-import { ref, reactive, computed, onMounted, provide, toRaw } from 'vue';
+import { ref, reactive, computed, onMounted, onUnmounted, provide, toRaw } from 'vue';
 import * as echarts from 'echarts';
 import { 
   InitSignalProcessor,
@@ -15,10 +15,13 @@ import {
   TimeAlign,
   StartCalculate,
   ExportData,
-  GetLatestRelease
+  GetLatestRelease,
+  DownloadUpdate,
+  CancelUpdateDownload,
+  InstallUpdate
 } from '../../wailsjs/go/main/App';
 
-import { BrowserOpenURL } from '../../wailsjs/runtime/runtime';
+import { EventsOn } from '../../wailsjs/runtime/runtime';
 
 import MessageContainer from './MessageContainer.vue';
 import HopkinsonModal from './HopkinsonModal.vue';
@@ -835,7 +838,32 @@ window.addEventListener('keyup', (e) => {
   }
 });
 
-// --- 5. 更新检查 ---
+// --- 5. 更新检查与下载 ---
+const downloadSources = [
+  { key: 'ghproxy', label: 'gh-proxy.com（首选）', prefix: 'https://gh-proxy.com/' },
+  { key: 'kdns', label: 'xsadwsd.kdns.fr', prefix: 'https://xsadwsd.kdns.fr/' },
+  { key: 'ednovas', label: 'github.ednovas.xyz', prefix: 'https://github.ednovas.xyz/' },
+  { key: 'tvv', label: 'tvv.tw', prefix: 'https://tvv.tw/' },
+  { key: 'imciel', label: 'ghproxy.imciel.com', prefix: 'https://ghproxy.imciel.com/' },
+  { key: 'fastgit', label: 'fastgit.cc', prefix: 'https://fastgit.cc/' },
+  { key: 'github', label: 'GitHub 直连', prefix: '' },
+];
+const selectedSource = ref('ghproxy');
+const updateState = ref('idle'); // idle / downloading / ready / installing
+const downloadPercent = ref(0);
+const downloadReceived = ref(0);
+const downloadTotal = ref(0);
+const installerPath = ref('');
+const cancelRequested = ref(false);
+let offUpdateProgress = null;
+
+const formatBytes = (bytes) => {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return (bytes / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 1) + ' ' + units[i];
+};
+
 const checkUpdate = async () => {
   try {
     const res = await GetLatestRelease();
@@ -852,13 +880,55 @@ const checkUpdate = async () => {
   }
 };
 
-const doDownload = (source) => {
-  let url = latestInfo.value.url;
-  if (source === 'accelerate') {
-    url = 'https://ghfast.top/https://' + url.replace('https://', '');
-  }
-  BrowserOpenURL(url);
+const doDownload = async () => {
+  if (updateState.value === 'downloading') return;
+  const source = downloadSources.find((s) => s.key === selectedSource.value);
+  if (!source || !latestInfo.value.url) return;
+  const url = source.prefix ? source.prefix + latestInfo.value.url : latestInfo.value.url;
+
   showUpdateModal.value = false;
+  updateState.value = 'downloading';
+  downloadPercent.value = 0;
+  downloadReceived.value = 0;
+  downloadTotal.value = 0;
+  cancelRequested.value = false;
+
+  try {
+    const path = await DownloadUpdate(url);
+    installerPath.value = path;
+    updateState.value = 'ready';
+  } catch (e) {
+    updateState.value = 'idle';
+    showUpdateModal.value = true;
+    if (cancelRequested.value) {
+      cancelRequested.value = false;
+      return;
+    }
+    console.error('更新包下载失败:', e);
+    notify('更新包下载失败，建议切换下载源后重试', 'error', 5000);
+  }
+};
+
+const cancelDownload = async () => {
+  if (updateState.value !== 'downloading') return;
+  cancelRequested.value = true;
+  try {
+    await CancelUpdateDownload();
+  } catch (e) {
+    console.error('取消下载失败:', e);
+  }
+};
+
+const installNow = async () => {
+  if (!installerPath.value || updateState.value === 'installing') return;
+  updateState.value = 'installing';
+  try {
+    await InstallUpdate(installerPath.value);
+  } catch (e) {
+    updateState.value = 'ready';
+    console.error('启动安装包失败:', e);
+    notify('启动安装包失败，请稍后重试', 'error', 5000);
+  }
 };
 
 // --- 6. 生命周期 ---
@@ -868,8 +938,18 @@ onMounted(async () => {
     myChart?.resize();
     syncCropLine();
   });
+  offUpdateProgress = EventsOn('update:progress', (p) => {
+    if (!p) return;
+    downloadReceived.value = p.received || 0;
+    downloadTotal.value = p.total || 0;
+    downloadPercent.value = typeof p.percent === 'number' && p.percent >= 0 ? Math.min(p.percent, 100) : 0;
+  });
   InitSignalProcessor();
   await checkUpdate();
+});
+
+onUnmounted(() => {
+  if (offUpdateProgress) offUpdateProgress();
 });
 
 // 消息通知
@@ -1184,15 +1264,85 @@ provide('globalNotify', notify);
   <Transition name="fade">
     <div v-if="showUpdateModal" class="update-modal-overlay" @click="showUpdateModal = false">
       <div class="update-card" @click.stop>
-        <div class="update-icon">🚀</div>
-        <h2>发现新版本</h2>
-        <p class="version-text">最新版本: {{ latestInfo.version }}</p>
-        <p class="current-text">当前版本: {{ latestInfo.currentVersion }}</p>
-        
-        <div class="btn-group">
+        <div class="update-head">
+          <span class="update-badge">发现新版本</span>
+          <button class="update-close" type="button" aria-label="关闭" @click="showUpdateModal = false">×</button>
+        </div>
+
+        <div class="version-switch">
+          <div class="version-chip">
+            <span class="version-label">当前版本</span>
+            <span class="version-value">{{ latestInfo.currentVersion }}</span>
+          </div>
+          <span class="version-arrow">→</span>
+          <div class="version-chip version-chip-new">
+            <span class="version-label">最新版本</span>
+            <span class="version-value">{{ latestInfo.version }}</span>
+          </div>
+        </div>
+
+        <div class="source-row">
+          <label for="updateSource">下载源</label>
+          <select id="updateSource" v-model="selectedSource" class="modern-select">
+            <option v-for="s in downloadSources" :key="s.key" :value="s.key">{{ s.label }}</option>
+          </select>
+        </div>
+        <p class="source-hint">下载失败时可切换其他源重试</p>
+
+        <div class="update-actions">
           <button class="btn btn-outline" @click="showUpdateModal = false">稍后再说</button>
-          <button class="btn btn-neutral" @click="doDownload('github')">下载（github源）</button>
-          <button class="btn btn-primary" @click="doDownload('accelerate')">下载（加速源）</button>
+          <button class="btn btn-primary" @click="doDownload()">开始下载</button>
+        </div>
+      </div>
+    </div>
+  </Transition>
+
+  <Transition name="fade">
+    <div v-if="updateState === 'downloading'" class="update-modal-overlay">
+      <div class="update-card" @click.stop>
+        <div class="update-head">
+          <span class="update-badge">正在下载更新</span>
+          <span class="update-version-tag">{{ latestInfo.version }}</span>
+        </div>
+
+        <div class="progress-head">
+          <span class="progress-percent">{{ downloadTotal > 0 ? downloadPercent.toFixed(1) + '%' : '下载中' }}</span>
+          <span class="progress-size">
+            {{ formatBytes(downloadReceived) }}<template v-if="downloadTotal > 0"> / {{ formatBytes(downloadTotal) }}</template>
+          </span>
+        </div>
+        <div class="progress-track">
+          <div
+            class="progress-fill"
+            :class="{ indeterminate: downloadTotal <= 0 }"
+            :style="downloadTotal > 0 ? { width: downloadPercent + '%' } : null"
+          ></div>
+        </div>
+        <p class="source-hint">下载完成后会提示是否立即安装</p>
+
+        <div class="update-actions">
+          <button class="btn btn-outline" @click="cancelDownload">取消下载</button>
+        </div>
+      </div>
+    </div>
+  </Transition>
+
+  <Transition name="fade">
+    <div v-if="updateState === 'ready' || updateState === 'installing'" class="update-modal-overlay">
+      <div class="update-card" @click.stop>
+        <div class="update-head">
+          <span class="update-badge update-badge-done">{{ updateState === 'installing' ? '正在安装' : '下载完成' }}</span>
+          <span class="update-version-tag">{{ latestInfo.version }}</span>
+        </div>
+
+        <h2 class="update-title">{{ updateState === 'installing' ? '正在启动安装程序' : '安装包已准备好' }}</h2>
+        <p class="update-desc">
+          {{ updateState === 'installing' ? '软件即将关闭，请按安装向导完成更新' : '是否现在安装新版本？安装时软件会自动关闭。' }}
+        </p>
+
+        <div v-if="updateState === 'ready'" class="update-actions">
+          <button class="btn btn-outline" @click="updateState = 'idle'">稍后安装</button>
+          <button class="btn btn-primary" @click="installNow">立即更新</button>
         </div>
       </div>
     </div>
@@ -2041,63 +2191,219 @@ provide('globalNotify', notify);
 }
 
 .update-card {
-  width: 380px;
+  width: 400px;
   box-sizing: border-box;
-  padding: 26px 24px 20px;
-  text-align: center;
+  padding: 20px 22px 18px;
+  text-align: left;
   background: #ffffff;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.28);
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.24);
 }
 
-.update-icon {
+.update-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.update-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+  color: var(--brand-dark);
+  background: #eef4ff;
+}
+
+.update-badge-done {
+  color: #2f7d4f;
+  background: #e8f7ee;
+}
+
+.update-close {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 52px;
-  height: 52px;
-  margin: 0 auto;
-  border-radius: 50%;
-  font-size: 24px;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  font-size: 18px;
   line-height: 1;
-  background: linear-gradient(135deg, var(--brand), var(--accent));
-  box-shadow: 0 6px 16px rgba(78, 105, 181, 0.28);
+  color: var(--text-3);
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
 }
 
-.update-card h2 {
-  margin: 14px 0 0;
-  font-size: 16px;
-  font-weight: 600;
+.update-close:hover {
   color: var(--text-1);
+  background: var(--bg-strip);
 }
 
-.version-text {
-  margin: 10px 0 2px;
-  font-family: var(--mono);
-  font-size: 13px;
-  color: var(--green);
-}
-
-.current-text {
-  margin: 0 0 18px;
+.update-version-tag {
   font-family: var(--mono);
   font-size: 12px;
   color: var(--text-3);
 }
 
-.update-card .btn-group {
-  display: grid;
-  grid-template-columns: 1fr 1.2fr 1.2fr;
-  gap: 8px;
+.version-switch {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 18px 0 4px;
 }
 
-.update-card .btn-group .btn {
-  height: 34px;
-  padding: 0 8px;
-  line-height: 1.2;
-  white-space: normal;
+.version-chip {
+  flex: 1;
+  min-width: 0;
+  padding: 10px 12px;
+  background: #f7f9fd;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+}
+
+.version-chip-new {
+  background: #f2f7ff;
+  border-color: #cfe0f8;
+}
+
+.version-label {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.version-value {
+  display: block;
+  overflow: hidden;
+  font-family: var(--mono);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-1);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.version-chip-new .version-value {
+  color: var(--brand-dark);
+}
+
+.version-arrow {
+  flex: 0 0 auto;
+  font-size: 14px;
+  color: var(--text-3);
+}
+
+.source-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 16px;
+  text-align: left;
+}
+
+.source-row label {
+  flex: 0 0 auto;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.source-row .modern-select {
+  flex: 1;
+}
+
+.source-hint {
+  margin: 6px 0 0;
+  font-size: 11.5px;
+  color: var(--text-3);
+  text-align: left;
+}
+
+.update-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 18px;
+}
+
+.update-actions .btn {
+  height: 36px;
+  padding: 0 12px;
   box-sizing: border-box;
+}
+
+.update-actions .btn:only-child {
+  grid-column: 1 / -1;
+}
+
+.update-title {
+  margin: 18px 0 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.update-desc {
+  margin: 8px 0 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-2);
+}
+
+.progress-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 20px;
+}
+
+.progress-percent {
+  font-family: var(--mono);
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.progress-size {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.progress-track {
+  position: relative;
+  height: 10px;
+  margin: 10px 0 0;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #e9eef8;
+}
+
+.progress-fill {
+  height: 100%;
+  width: 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--brand), var(--accent));
+  transition: width 0.2s linear;
+}
+
+.progress-fill.indeterminate {
+  width: 35%;
+  animation: progress-indeterminate 1.1s ease-in-out infinite;
+}
+
+@keyframes progress-indeterminate {
+  0% { margin-left: -35%; }
+  100% { margin-left: 100%; }
 }
 
 /* 过渡 */

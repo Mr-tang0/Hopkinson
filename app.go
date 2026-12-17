@@ -55,6 +55,30 @@ func (a *App) GetLatestRelease() (backend.UpdateResult, error) {
 	return a.updateService.GetUpdateInfo()
 }
 
+// DownloadUpdate 由软件自身下载更新包，并通过 update:progress 事件推送下载进度
+func (a *App) DownloadUpdate(downloadURL string) (string, error) {
+	return a.updateService.Download(downloadURL, func(p backend.DownloadProgress) {
+		runtime.EventsEmit(a.ctx, "update:progress", p)
+	})
+}
+
+// CancelUpdateDownload 取消正在进行的更新包下载
+func (a *App) CancelUpdateDownload() {
+	a.updateService.CancelDownload()
+}
+
+// InstallUpdate 启动已下载的安装包，随后退出当前程序以便安装
+func (a *App) InstallUpdate(path string) error {
+	if err := a.updateService.Install(path); err != nil {
+		return err
+	}
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		runtime.Quit(a.ctx)
+	}()
+	return nil
+}
+
 func (a *App) GetConfigPath() string {
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
