@@ -2,15 +2,14 @@ package main
 
 import (
 	"Hopkinson_Decoder/backend"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/csv"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"log"
 	"math"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,8 +22,28 @@ import (
 
 // App struct
 type App struct {
-	ctx    context.Context
-	hopBar *backend.SignalProcessor
+	ctx           context.Context
+	hopBar        *backend.SignalProcessor
+	updateService *backend.UpdateService
+
+	//多测试会话
+	tests    []*TestSession
+	activeID string
+	testSeq  int
+
+	//项目信息
+	projectName string
+	projectPath string
+
+	//项目修改检测快照
+	initialSnapshot []byte
+	savedSnapshot   []byte
+
+	//更新安装等内部退出时跳过保存提醒
+	skipClosePrompt bool
+
+	//关闭确认弹窗已发给前端，避免重复弹出
+	closePrompting bool
 }
 
 type APIResponse struct {
@@ -41,7 +60,10 @@ func NewApp() *App {
 // so we can call the runtime methods
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
-	a.hopBar = backend.NewSignalProcessor()
+	a.updateService = &backend.UpdateService{}
+	a.ensureProject()
+	a.ensureTests()
+	a.initialSnapshot, _ = a.projectSnapshot()
 }
 
 // 定义配置文件的总结构
@@ -50,52 +72,33 @@ type ConfigData struct {
 	Sample        backend.Sample                  `json:"sample"`
 }
 
-type GitHubRelease struct {
-	TagName string `json:"tag_name"`
-	HTMLURL string `json:"html_url"`
-	Assets  []struct {
-		Name               string `json:"name"`
-		BrowserDownloadURL string `json:"browser_download_url"`
-	} `json:"assets"`
+func (a *App) GetLatestRelease() (backend.UpdateResult, error) {
+	return a.updateService.GetUpdateInfo()
 }
 
-// CheckUpdate 只负责从 GitHub 获取最新发布信息
-func (a *App) GetLatestRelease() (map[string]string, error) {
-	repo := "Mr-tang0/Hopkinson"
-	url := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
+// DownloadUpdate 由软件自身下载更新包，并通过 update:progress 事件推送下载进度
+func (a *App) DownloadUpdate(downloadURL string) (string, error) {
+	return a.updateService.Download(downloadURL, func(p backend.DownloadProgress) {
+		runtime.EventsEmit(a.ctx, "update:progress", p)
+	})
+}
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Get(url)
-	if err != nil {
-		fmt.Printf("HTTP请求失败: %v\n", err)
-		return nil, err
+// CancelUpdateDownload 取消正在进行的更新包下载
+func (a *App) CancelUpdateDownload() {
+	a.updateService.CancelDownload()
+}
+
+// InstallUpdate 启动已下载的安装包，随后退出当前程序以便安装
+func (a *App) InstallUpdate(path string) error {
+	if err := a.updateService.Install(path); err != nil {
+		return err
 	}
-	defer resp.Body.Close()
-
-	fmt.Printf("GitHub 返回状态码: %d\n", resp.StatusCode)
-	if resp.StatusCode != 200 {
-		return nil, errors.New("获取最新发布信息失败")
-	}
-
-	bodyBytes, _ := io.ReadAll(resp.Body)
-
-	var release GitHubRelease
-	if err := json.Unmarshal(bodyBytes, &release); err != nil {
-		fmt.Printf("JSON 解析失败: %v\n", err)
-		return nil, err
-	}
-
-	downloadUrl := release.HTMLURL // 兜底跳转到发布页
-	if len(release.Assets) > 0 {
-		downloadUrl = release.Assets[0].BrowserDownloadURL
-	}
-
-	println("release", release.TagName, downloadUrl)
-
-	return map[string]string{
-		"version":     release.TagName,
-		"downloadUrl": downloadUrl,
-	}, nil
+	a.skipClosePrompt = true
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		runtime.Quit(a.ctx)
+	}()
+	return nil
 }
 
 func (a *App) GetConfigPath() string {
@@ -146,22 +149,26 @@ func (a *App) LoadConfig() (ConfigData, error) {
 
 	for name, m := range raw.HopkinsonList {
 		bar := backend.HopkinsonBar{
-			Type:       name,
-			Mode:       m["mode"],
-			Material:   m["material"],
-			BridgeType: m["bridgeType"],
+			Type:     name,
+			Mode:     m["mode"],
+			Material: m["material"],
 		}
 		// 转换数值型字段
 		bar.Diameter, _ = strconv.ParseFloat(m["diameter"], 64)
 		bar.YoungSPa, _ = strconv.ParseFloat(m["youngs"], 64)
 		bar.SoundVelocity, _ = strconv.ParseFloat(m["soundVelocity"], 64)
-		bar.GageFactor, _ = strconv.ParseFloat(m["gageFactor"], 64)
-		bar.BridgeTensionV, _ = strconv.ParseFloat(m["excitationVoltage"], 64)
-		bar.Coefficient, _ = strconv.ParseFloat(m["calibrationFactor"], 64)
+		bar.IncidentCoefficient, _ = strconv.ParseFloat(m["incidentCalibrationFactor"], 64)
+		bar.TransmittedCoefficient, _ = strconv.ParseFloat(m["transmittedCalibrationFactor"], 64)
+		bar.EnableDispersionCorrection = m["enableDispersionCorrection"] == "true"
 		bar.PoissonRatio, _ = strconv.ParseFloat(m["poissonRatio"], 64)
-		bar.Damping, _ = strconv.ParseFloat(m["dampingCoefficient"], 64)
-		bar.FirstLength, _ = strconv.ParseFloat(m["lengthA"], 64)
-		bar.SecondLength, _ = strconv.ParseFloat(m["lengthB"], 64)
+		bar.IncidentGaugeToEndDistance, _ = strconv.ParseFloat(m["incidentGaugeToEndDistance"], 64)
+		bar.TransmitGaugeToEndDistance, _ = strconv.ParseFloat(m["transmitGaugeToEndDistance"], 64)
+		if bar.IncidentCoefficient == 0 && m["calibrationFactor"] != "" {
+			bar.IncidentCoefficient, _ = strconv.ParseFloat(m["calibrationFactor"], 64)
+		}
+		if bar.TransmittedCoefficient == 0 && m["calibrationFactor"] != "" {
+			bar.TransmittedCoefficient, _ = strconv.ParseFloat(m["calibrationFactor"], 64)
+		}
 
 		res.HopkinsonList[name] = bar
 	}
@@ -169,8 +176,15 @@ func (a *App) LoadConfig() (ConfigData, error) {
 	res.Sample.Name = raw.Sample["name"]
 	res.Sample.Number = raw.Sample["number"]
 	res.Sample.Material = raw.Sample["material"]
+	res.Sample.Shape = raw.Sample["shape"]
+	if res.Sample.Shape == "" {
+		res.Sample.Shape = "cylinder"
+	}
 	res.Sample.Diameter, _ = strconv.ParseFloat(raw.Sample["diameter"], 64)
+	res.Sample.CrossSectionWidth, _ = strconv.ParseFloat(raw.Sample["crossSectionWidth"], 64)
+	res.Sample.CrossSectionLength, _ = strconv.ParseFloat(raw.Sample["crossSectionLength"], 64)
 	res.Sample.Length, _ = strconv.ParseFloat(raw.Sample["length"], 64)
+	res.Sample.Area, _ = strconv.ParseFloat(raw.Sample["area"], 64)
 
 	return res, nil
 }
@@ -191,23 +205,48 @@ func (a *App) SaveBarConfig(name string, bar backend.HopkinsonBar) (bool, error)
 	}
 
 	strBar := map[string]string{
-		"mode":               bar.Mode,
-		"material":           bar.Material,
-		"diameter":           fmt.Sprintf("%v", bar.Diameter),
-		"youngs":             fmt.Sprintf("%v", bar.YoungSPa),
-		"soundVelocity":      fmt.Sprintf("%v", bar.SoundVelocity),
-		"bridgeType":         bar.BridgeType,
-		"gageFactor":         fmt.Sprintf("%v", bar.GageFactor),
-		"excitationVoltage":  fmt.Sprintf("%v", bar.BridgeTensionV),
-		"calibrationFactor":  fmt.Sprintf("%v", bar.Coefficient),
-		"poissonRatio":       fmt.Sprintf("%v", bar.PoissonRatio),
-		"dampingCoefficient": fmt.Sprintf("%v", bar.Damping),
-		"lengthA":            fmt.Sprintf("%v", bar.FirstLength),
-		"lengthB":            fmt.Sprintf("%v", bar.SecondLength),
+		"mode":                         bar.Mode,
+		"material":                     bar.Material,
+		"diameter":                     fmt.Sprintf("%v", bar.Diameter),
+		"youngs":                       fmt.Sprintf("%v", bar.YoungSPa),
+		"soundVelocity":                fmt.Sprintf("%v", bar.SoundVelocity),
+		"incidentCalibrationFactor":    fmt.Sprintf("%v", bar.IncidentCoefficient),
+		"transmittedCalibrationFactor": fmt.Sprintf("%v", bar.TransmittedCoefficient),
+		"enableDispersionCorrection":   fmt.Sprintf("%t", bar.EnableDispersionCorrection),
+		"poissonRatio":                 fmt.Sprintf("%v", bar.PoissonRatio),
+		"incidentGaugeToEndDistance":   fmt.Sprintf("%v", bar.IncidentGaugeToEndDistance),
+		"transmitGaugeToEndDistance":   fmt.Sprintf("%v", bar.TransmitGaugeToEndDistance),
 	}
 
 	list := fullConfig["hopkinsonList"].(map[string]interface{})
 	list[name] = strBar
+
+	finalData, err := json.MarshalIndent(fullConfig, "", "    ")
+	if err != nil {
+		return false, err
+	}
+
+	err = os.WriteFile(a.GetConfigPath(), finalData, 0644)
+	return err == nil, err
+}
+
+func (a *App) DeleteBarConfig(name string) (bool, error) {
+	var fullConfig map[string]interface{}
+	data, err := os.ReadFile(a.GetConfigPath())
+	if err != nil {
+		return false, err
+	}
+
+	if err := json.Unmarshal(data, &fullConfig); err != nil {
+		return false, err
+	}
+
+	list, ok := fullConfig["hopkinsonList"].(map[string]interface{})
+	if !ok {
+		return false, nil
+	}
+
+	delete(list, name)
 
 	finalData, err := json.MarshalIndent(fullConfig, "", "    ")
 	if err != nil {
@@ -230,11 +269,15 @@ func (app *App) SaveSampleConfig(sample backend.Sample) (bool, error) {
 	}
 
 	strSample := map[string]string{
-		"number":   fmt.Sprintf("%v", sample.Number),
-		"name":     sample.Name,
-		"material": sample.Material,
-		"diameter": fmt.Sprintf("%v", sample.Diameter),
-		"length":   fmt.Sprintf("%v", sample.Length),
+		"number":             fmt.Sprintf("%v", sample.Number),
+		"name":               sample.Name,
+		"material":           sample.Material,
+		"shape":              sample.Shape,
+		"diameter":           fmt.Sprintf("%v", sample.Diameter),
+		"crossSectionWidth":  fmt.Sprintf("%v", sample.CrossSectionWidth),
+		"crossSectionLength": fmt.Sprintf("%v", sample.CrossSectionLength),
+		"length":             fmt.Sprintf("%v", sample.Length),
+		"area":               fmt.Sprintf("%v", sample.Area),
 	}
 
 	fullConfig["sample"] = strSample
@@ -256,26 +299,56 @@ func (app *App) SaveSampleConfig(sample backend.Sample) (bool, error) {
 type ShpbData struct {
 	IncWave   backend.ShpbSignal `json:"incWave"`
 	TransWave backend.ShpbSignal `json:"transWave"`
-	IncFFT    backend.ShpbSignal `json:"incFFT"`
-	TransFFT  backend.ShpbSignal `json:"transFFT"`
 	Message   string             `json:"message"`
 	Success   bool               `json:"success"`
 }
 
-func (a *App) LoadShpbData(incData string, transData string) ShpbData {
-	err := a.hopBar.ParseData(incData, transData)
+func (a *App) SelectWaveFile(title string) (string, error) {
+	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{Title: title})
+}
+
+func (a *App) LoadShpbData(incPath string, transPath string) ShpbData {
+	a.ensureTests()
+
+	incData, err := os.ReadFile(incPath)
+	if err != nil {
+		return ShpbData{Message: "读取入射波文件失败: " + err.Error()}
+	}
+	transData, err := os.ReadFile(transPath)
+	if err != nil {
+		return ShpbData{Message: "读取透射波文件失败: " + err.Error()}
+	}
+
+	err = a.hopBar.ParseData(strings.TrimPrefix(string(incData), "\uFEFF"), strings.TrimPrefix(string(transData), "\uFEFF"))
 	if err != nil {
 		return ShpbData{Success: false, Message: "数据加载失败: " + err.Error()}
 	}
 
-	incFFT := a.hopBar.IncWave.FFT()
-	transFFT := a.hopBar.TransWave.FFT()
+	// 新数据需要清空之前测试的截取波形、对齐状态与计算结果
+	a.hopBar.IncWaveCrop = backend.ShpbSignal{}
+	a.hopBar.RefWaveCrop = backend.ShpbSignal{}
+	a.hopBar.TransWaveCrop = backend.ShpbSignal{}
+	a.hopBar.CropDataStartAndEnd = map[string]*backend.Range{
+		"inc":   {Start: 0, End: 0},
+		"ref":   {Start: 0, End: 0},
+		"trans": {Start: 0, End: 0},
+	}
+	a.hopBar.CalculateStartTime = 0
+	a.hopBar.Result = backend.CalculationResult{}
+
+	if s := a.activeSession(); s != nil {
+		s.IncPath = incPath
+		s.TransPath = transPath
+		s.IncFileName = filepath.Base(incPath)
+		s.TransFileName = filepath.Base(transPath)
+	}
+
+	// 应用已保存的基线偏移与高频滤波设置
+	a.updateProcessedWaves()
 
 	return ShpbData{
 		IncWave:   a.hopBar.IncWaveShow,
 		TransWave: a.hopBar.TransWaveShow,
-		IncFFT:    *incFFT,
-		TransFFT:  *transFFT,
 		Success:   true,
 		Message:   "数据加载完成",
 	}
@@ -344,7 +417,6 @@ func (a *App) SetWaveRange(waveType string, start float64, end float64) CropData
 }
 
 func (a *App) SaveSampleDetails(sample backend.Sample) bool {
-	print(sample.Diameter)
 	if a.hopBar == nil {
 		return false
 	}
@@ -362,15 +434,36 @@ func (a *App) SaveHopkinsonDetails(bar backend.HopkinsonBar) bool {
 
 // 基线校准
 func (a *App) updateProcessedWaves() {
-	a.hopBar.IncWaveShow = a.hopBar.IncWave.DeepCopy()
-	a.hopBar.IncWaveShow.ApplyBaseline(a.hopBar.OffsetINC / 1000.0)
-	a.hopBar.IncWaveShow.ApplyLowPassFilter(a.hopBar.LowPassFreq)
-	a.hopBar.IncWaveShow.ApplyHighPassFilter(a.hopBar.HighPassFreq)
+	// 处理顺序：先按通道各自的高频配置做零相位低通滤波，再做基线校准。
+	// 滤波采用零相位实现，不会引入相位滞后，因此不影响后续对齐与计算。
+	a.hopBar.UpdateProcessedWaves()
+}
 
-	a.hopBar.TransWaveShow = a.hopBar.TransWave.DeepCopy()
-	a.hopBar.TransWaveShow.ApplyBaseline(a.hopBar.OffsetTRANS / 1000.0)
-	a.hopBar.TransWaveShow.ApplyLowPassFilter(a.hopBar.LowPassFreq)
-	a.hopBar.TransWaveShow.ApplyHighPassFilter(a.hopBar.HighPassFreq)
+// SetFilterConfig 设置单个通道的高频滤波参数并立即重新处理波形
+func (a *App) SetFilterConfig(channel string, filterType string, cutoff float64) BaselineData {
+	cfg := backend.FilterConfig{Type: filterType, Cutoff: cutoff}
+
+	switch channel {
+	case "inc":
+		a.hopBar.IncFilter = cfg
+	case "trans":
+		a.hopBar.TransFilter = cfg
+	default:
+		return BaselineData{Message: "未知通道", Success: false}
+	}
+
+	a.updateProcessedWaves()
+
+	wave := a.hopBar.IncWaveShow
+	if channel == "trans" {
+		wave = a.hopBar.TransWaveShow
+	}
+	return BaselineData{
+		Wave:     wave,
+		WaveType: channel,
+		Message:  "滤波已应用",
+		Success:  true,
+	}
 }
 
 type BaselineData struct {
@@ -408,60 +501,100 @@ func (a *App) BaselineCorrection(data map[string]float64) BaselineData {
 	return BaselineData{}
 }
 
-// 频谱滤波
-
-type FilterData struct {
-	Waves    []backend.ShpbSignal `json:"Waves"`
-	WaveType string               `json:"WaveType"`
-	Message  string               `json:"Message"`
-	Success  bool                 `json:"Success"`
+// AutoBaselineResult 自动基线调整结果（两路波形同时返回）
+type AutoBaselineResult struct {
+	IncWave     backend.ShpbSignal `json:"IncWave"`
+	TransWave   backend.ShpbSignal `json:"TransWave"`
+	IncOffset   float64            `json:"IncOffset"`
+	TransOffset float64            `json:"TransOffset"`
+	Message     string             `json:"Message"`
+	Success     bool               `json:"Success"`
 }
 
-func (a *App) SpectrumFilter(data map[string]float64) FilterData {
-	a.hopBar.LowPassFreq = float64(data["high"])
-	a.hopBar.HighPassFreq = float64(data["low"])
-	a.updateProcessedWaves()
+// meanOfFirstN 计算前 n 个采样点的平均值
+func meanOfFirstN(values []float64, n int) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	if n > len(values) {
+		n = len(values)
+	}
+	sum := 0.0
+	for i := 0; i < n; i++ {
+		sum += values[i]
+	}
+	return sum / float64(n)
+}
 
-	return FilterData{
-		Message:  "Success",
-		Success:  true,
-		WaveType: "Spectrum",
-		Waves:    []backend.ShpbSignal{a.hopBar.IncWaveShow, a.hopBar.TransWaveShow},
+// AutoBaselineCorrection 取两路曲线前 100 个点的均值作为基线并扣除
+func (a *App) AutoBaselineCorrection() AutoBaselineResult {
+	if a.hopBar == nil {
+		return AutoBaselineResult{Message: "信号处理器未初始化", Success: false}
+	}
+	if len(a.hopBar.IncWaveShow.Y) == 0 || len(a.hopBar.TransWaveShow.Y) == 0 {
+		return AutoBaselineResult{Message: "请先加载波形数据", Success: false}
 	}
 
+	const sampleCount = 100
+	incMean := meanOfFirstN(a.hopBar.IncWaveShow.Y, sampleCount)
+	transMean := meanOfFirstN(a.hopBar.TransWaveShow.Y, sampleCount)
+
+	// 偏移量的单位是 mV，波形数据单位是 V
+	a.hopBar.OffsetINC += incMean * 1000.0
+	a.hopBar.OffsetTRANS += transMean * 1000.0
+	a.updateProcessedWaves()
+
+	return AutoBaselineResult{
+		IncWave:     a.hopBar.IncWaveShow,
+		TransWave:   a.hopBar.TransWaveShow,
+		IncOffset:   a.hopBar.OffsetINC,
+		TransOffset: a.hopBar.OffsetTRANS,
+		Message:     "自动基线调整完成",
+		Success:     true,
+	}
 }
 
 // 时域对齐
 type AlignResult struct {
 	Success bool                 `json:"Success"`
-	Waves   []backend.ShpbSignal `json:"Waves"` // 顺序：0-入射, 1-反射, 2-透射
+	Waves   []backend.ShpbSignal `json:"Waves"` // 顺序：0-入射, 1-反射, 2-透射, 3-计算反射波
 	Message string               `json:"Message"`
 }
 
 func (a *App) TimeAlign(AlignType string) AlignResult {
 	println(AlignType)
+	a.ensureTests()
 
 	var alignedWaves []backend.ShpbSignal
 
 	switch AlignType {
-	case "1":
+	case "peak":
 		alignedWaves = a.hopBar.AlignPeak()
-	case "2":
+	case "time":
 		alignedWaves = a.hopBar.AlignTime()
+	case "gb":
+		alignedWaves = a.hopBar.AlignGB()
 	default:
-
-	}
-
-	if alignedWaves == nil {
 		return AlignResult{
 			Success: false,
-			Message: "对齐失败：未找到有效峰值",
+			Message: "无效的对齐类型",
+		}
+
+	}
+	if len(alignedWaves) < 4 {
+		return AlignResult{
+			Success: false,
+			Message: "对齐失败：请先截取入射、反射、透射波区间",
 		}
 	}
 
 	a.hopBar.IncWaveCrop = alignedWaves[0]
 	a.hopBar.RefWaveCrop = alignedWaves[1]
 	a.hopBar.TransWaveCrop = alignedWaves[2]
+
+	if s := a.activeSession(); s != nil {
+		s.AlignType = AlignType
+	}
 
 	return AlignResult{
 		Success: true,
@@ -471,8 +604,9 @@ func (a *App) TimeAlign(AlignType string) AlignResult {
 }
 
 func (a *App) ManulAlign(data map[string]float64) AlignResult {
+	a.ensureTests()
 	alignedWaves := a.hopBar.AlignManul(data)
-	if alignedWaves == nil {
+	if alignedWaves == nil || len(alignedWaves) < 4 {
 		return AlignResult{
 			Success: false,
 			Message: "对齐失败：未找到有效峰值",
@@ -482,6 +616,14 @@ func (a *App) ManulAlign(data map[string]float64) AlignResult {
 	a.hopBar.IncWaveCrop = alignedWaves[0]
 	a.hopBar.RefWaveCrop = alignedWaves[1]
 	a.hopBar.TransWaveCrop = alignedWaves[2]
+
+	if s := a.activeSession(); s != nil {
+		s.AlignType = "manual"
+		s.ManualOffsets = make(map[string]float64, len(data))
+		for k, v := range data {
+			s.ManualOffsets[k] = v
+		}
+	}
 
 	return AlignResult{
 		Success: true,
@@ -499,54 +641,129 @@ func (a *App) InitSignalProcessor() {
 
 }
 
-func (a *App) StartCalculate(calcType string) backend.CalculationResult {
+func (a *App) StartCalculate(calcType string, startTime float64) backend.CalculationResult {
 	println(calcType)
+	a.ensureTests()
+	a.hopBar.CalculateStartTime = startTime
+	if s := a.activeSession(); s != nil {
+		s.CalcType = calcType
+	}
 	result := a.hopBar.Calculate(calcType)
 	return result
 }
 
-func (a *App) ExportData() string {
-	filePath, err := runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{
-		Title:           "保存实验结果",
-		DefaultFilename: "SHPB_Results.csv",
-		Filters: []runtime.FileFilter{
-			{DisplayName: "CSV Files (*.csv)", Pattern: "*.csv"},
-			{DisplayName: "Excel Files (*.xlsx)", Pattern: "*.xlsx"},
-		},
-	})
+// 导出默认项目名
+const defaultProjectName = "Hopkinson_Project"
 
-	if err != nil {
-		return "error: 对话框打开失败"
-	}
-	if filePath == "" {
-		return "cancelled" // 用户取消了
-	}
-
-	err = a.saveToFile(filePath)
-	if err != nil {
-		log.Println(err)
-		return "error: 保存文件失败"
-	}
-
-	return filePath
+// ExportResult 导出结果
+type ExportResult struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+	Path    string `json:"path"`
 }
 
-func (a *App) saveToFile(path string) error {
-	res := a.hopBar.Result
-	if len(res.StressTime.X) == 0 {
-		return fmt.Errorf("没有可导出的计算结果")
+// exportTest 参与导出的测试
+type exportTest struct {
+	Name   string
+	Result backend.CalculationResult
+}
+
+// hasExportData 判断测试是否有可导出的计算结果或截取波形
+func hasExportData(res backend.CalculationResult) bool {
+	return len(res.StressTime.X) > 0 ||
+		len(res.IncWaveCrop.Y) > 0 ||
+		len(res.RefWaveCrop.Y) > 0 ||
+		len(res.TransWaveCrop.Y) > 0
+}
+
+// sanitizeFileName 清理文件名中的非法字符
+func sanitizeFileName(name string) string {
+	replacer := strings.NewReplacer(
+		`\`, "_", "/", "_", ":", "_", "*", "_", "?", "_",
+		`"`, "_", "<", "_", ">", "_", "|", "_", "[", "_", "]", "_",
+	)
+	name = replacer.Replace(strings.TrimSpace(name))
+	name = strings.Trim(name, " .")
+	if name == "" {
+		name = "test"
+	}
+	return name
+}
+
+// uniqueExportFolder 在目标目录下生成不重名的项目文件夹
+func uniqueExportFolder(dir, base string) string {
+	folder := filepath.Join(dir, base)
+	if _, err := os.Stat(folder); os.IsNotExist(err) {
+		return folder
+	}
+	for i := 2; ; i++ {
+		folder = filepath.Join(dir, fmt.Sprintf("%s_%d", base, i))
+		if _, err := os.Stat(folder); os.IsNotExist(err) {
+			return folder
+		}
+	}
+}
+
+// ExportData 按项目导出全部测试结果：只选择保存位置，随后新建以项目名命名的文件夹
+func (a *App) ExportData(format string) ExportResult {
+	a.ensureProject()
+	a.ensureTests()
+
+	projectBase := sanitizeFileName(a.projectName)
+
+	format = strings.ToLower(strings.TrimSpace(format))
+	if format != "csv" && format != "xlsx" && format != "mat" {
+		return ExportResult{Message: "不支持的导出格式"}
 	}
 
-	// 1. 获取后缀名并转为小写
-	ext := strings.ToLower(filepath.Ext(path))
-
-	// 2. 分支处理
-	if ext == ".csv" {
-		return a.saveAsCSV(path, res)
+	dir, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{Title: "选择导出位置"})
+	if err != nil {
+		return ExportResult{Message: "对话框打开失败"}
+	}
+	if dir == "" {
+		return ExportResult{Message: "cancelled"}
 	}
 
-	// 默认或 .xlsx 使用 Excelize
-	return a.saveAsExcel(path, res)
+	tests := make([]exportTest, 0, len(a.tests))
+	for _, t := range a.tests {
+		res := t.Processor.Result
+		if hasExportData(res) {
+			tests = append(tests, exportTest{Name: t.Name, Result: res})
+		}
+	}
+	if len(tests) == 0 {
+		return ExportResult{Message: "没有可导出的数据，请先完成计算或截取波形"}
+	}
+
+	folder := uniqueExportFolder(dir, projectBase)
+	if err := os.MkdirAll(folder, 0755); err != nil {
+		log.Println(err)
+		return ExportResult{Message: "创建导出文件夹失败"}
+	}
+
+	switch format {
+	case "csv":
+		// 每个测试单独一个 CSV 文件
+		for i, t := range tests {
+			fileName := fmt.Sprintf("%02d_%s.csv", i+1, sanitizeFileName(t.Name))
+			if err := a.saveAsCSV(filepath.Join(folder, fileName), t.Result); err != nil {
+				log.Println(err)
+				return ExportResult{Message: "导出 CSV 失败"}
+			}
+		}
+	case "xlsx":
+		if err := a.saveAsExcelProject(filepath.Join(folder, projectBase+".xlsx"), tests); err != nil {
+			log.Println(err)
+			return ExportResult{Message: "导出 Excel 失败"}
+		}
+	case "mat":
+		if err := a.saveAsMatLabProject(filepath.Join(folder, projectBase+".mat"), tests); err != nil {
+			log.Println(err)
+			return ExportResult{Message: "导出 MATLAB 失败"}
+		}
+	}
+
+	return ExportResult{Success: true, Message: "导出完成", Path: folder}
 }
 
 // 保存为真正的 CSV 格式
@@ -563,50 +780,312 @@ func (a *App) saveAsCSV(path string, res backend.CalculationResult) error {
 	writer := csv.NewWriter(file)
 	defer writer.Flush()
 
-	// 写入表头
-	writer.Write([]string{"时间 (s)", "应变 (Strain)", "应变率 (1/s)", "应力 (MPa)"})
+	type cropInfo struct {
+		name string
+		x, y []float64
+	}
+	crops := []cropInfo{
+		{"入射波", res.IncWaveCrop.X, res.IncWaveCrop.Y},
+		{"反射波", res.RefWaveCrop.X, res.RefWaveCrop.Y},
+		{"透射波", res.TransWaveCrop.X, res.TransWaveCrop.Y},
+	}
 
-	// 写入数据
-	for i := 0; i < len(res.StressTime.X); i++ {
-		record := []string{
-			fmt.Sprintf("%.8f", res.StrainTime.X[i]),
-			fmt.Sprintf("%.8f", res.StrainTime.Y[i]),
-			fmt.Sprintf("%.8f", res.StrainRateTime.Y[i]),
-			fmt.Sprintf("%.8f", res.StressTime.Y[i]),
-		}
-		if err := writer.Write(record); err != nil {
-			return err
+	// 所有数据的表头放在同一行，数值按各自的列并排输出。
+	headers := []string{
+		"时间 (s)", "工程应变", "工程应变率 (1/s)", "工程应力 (MPa)",
+		"真应变", "真应变率 (1/s)", "真应力 (MPa)",
+	}
+	for _, c := range crops {
+		headers = append(headers, c.name+" 时间 (s)", c.name+" 幅值 (V)")
+	}
+	writer.Write(headers)
+
+	hasCalc := len(res.StressTime.X) > 0
+	maxLen := 0
+	if hasCalc {
+		maxLen = len(res.StressTime.X)
+	}
+	for _, c := range crops {
+		if len(c.x) > maxLen {
+			maxLen = len(c.x)
 		}
 	}
+	for i := 0; i < maxLen; i++ {
+		row := make([]string, 0, len(headers))
+		if hasCalc && i < len(res.StressTime.X) {
+			row = append(row,
+				fmt.Sprintf("%.8f", res.StrainTime.X[i]),
+				fmt.Sprintf("%.8f", res.StrainTime.Y[i]),
+				fmt.Sprintf("%.8f", res.StrainRateTime.Y[i]),
+				fmt.Sprintf("%.8f", res.StressTime.Y[i]),
+				fmt.Sprintf("%.8f", res.TrueStrainTime.Y[i]),
+				fmt.Sprintf("%.8f", res.TrueStrainRateTime.Y[i]),
+				fmt.Sprintf("%.8f", res.TrueStressTime.Y[i]),
+			)
+		} else {
+			row = append(row, "", "", "", "", "", "", "")
+		}
+		for _, c := range crops {
+			if i < len(c.x) {
+				row = append(row, fmt.Sprintf("%.8f", c.x[i]), fmt.Sprintf("%.8f", c.y[i]))
+			} else {
+				row = append(row, "", "")
+			}
+		}
+		writer.Write(row)
+	}
+
 	return nil
 }
 
-// 保存为 Excel 格式
-func (a *App) saveAsExcel(path string, res backend.CalculationResult) error {
+// excelSheetName 生成合法且不重复的工作表名（Excel 限制 31 个字符）
+func excelSheetName(index int, name string) string {
+	base := fmt.Sprintf("%02d_%s", index, sanitizeFileName(name))
+	runes := []rune(base)
+	if len(runes) > 31 {
+		runes = runes[:31]
+	}
+	return string(runes)
+}
+
+// saveAsExcelProject 保存为 Excel：一个文件多个工作表，每个测试一个工作表
+func (a *App) saveAsExcelProject(path string, tests []exportTest) error {
 	f := excelize.NewFile()
 	defer f.Close()
 
-	sheet := "TimeHistory"
-	f.SetSheetName("Sheet1", sheet)
+	for i, t := range tests {
+		sheet := excelSheetName(i+1, t.Name)
+		if i == 0 {
+			if err := f.SetSheetName("Sheet1", sheet); err != nil {
+				return err
+			}
+		} else {
+			if _, err := f.NewSheet(sheet); err != nil {
+				return err
+			}
+		}
+		if err := writeExcelSheet(f, sheet, t.Result); err != nil {
+			return err
+		}
+	}
+
+	return f.SaveAs(path)
+}
+
+// writeExcelSheet 将单个测试的计算结果与截取波形写入指定工作表
+func writeExcelSheet(f *excelize.File, sheet string, res backend.CalculationResult) error {
+	if len(res.StressTime.X) > 0 && (len(res.StrainTime.X) < len(res.StressTime.X) || len(res.StrainTime.Y) < len(res.StressTime.X) || len(res.StrainRateTime.Y) < len(res.StressTime.X) || len(res.StressTime.Y) < len(res.StressTime.X) || len(res.TrueStrainTime.Y) < len(res.StressTime.X) || len(res.TrueStrainRateTime.Y) < len(res.StressTime.X) || len(res.TrueStressTime.Y) < len(res.StressTime.X)) {
+		return fmt.Errorf("inconsistent time-history data lengths")
+	}
+	if len(res.StressStrain.X) > 0 && (len(res.StressStrain.Y) < len(res.StressStrain.X) || len(res.TrueStressStrain.X) < len(res.StressStrain.X) || len(res.TrueStressStrain.Y) < len(res.StressStrain.X)) {
+		return fmt.Errorf("inconsistent stress-strain data lengths")
+	}
 
 	sw, err := f.NewStreamWriter(sheet)
 	if err != nil {
 		return err
 	}
 
-	sw.SetRow("A1", []interface{}{"时间 (s)", "应变", "应变率 (1/s)", "应力 (MPa)"})
-
-	for i := 0; i < len(res.StressTime.X); i++ {
-		row := i + 2
-		cell, _ := excelize.CoordinatesToCellName(1, row)
-		sw.SetRow(cell, []interface{}{
-			res.StrainTime.X[i],
-			res.StrainTime.Y[i],
-			res.StrainRateTime.Y[i],
-			res.StressTime.Y[i],
-		})
+	type cropInfo struct {
+		name string
+		x, y []float64
 	}
-	sw.Flush()
+	crops := []cropInfo{
+		{"入射波", res.IncWaveCrop.X, res.IncWaveCrop.Y},
+		{"反射波", res.RefWaveCrop.X, res.RefWaveCrop.Y},
+		{"透射波", res.TransWaveCrop.X, res.TransWaveCrop.Y},
+	}
+	headers := []interface{}{
+		"时间 (s)", "工程应变", "工程应变率 (1/s)", "工程应力 (MPa)",
+		"真应变", "真应变率 (1/s)", "真应力 (MPa)",
+	}
+	for _, c := range crops {
+		headers = append(headers, c.name+" 时间 (s)", c.name+" 幅值 (V)")
+	}
+	if len(res.StressTime.X) == 0 {
+		headers = headers[7:]
+	}
+	if err := sw.SetRow("A1", headers); err != nil {
+		return err
+	}
 
-	return f.SaveAs(path)
+	maxLen := len(res.StressTime.X)
+	for _, c := range crops {
+		if len(c.x) > maxLen {
+			maxLen = len(c.x)
+		}
+	}
+	for i := 0; i < maxLen; i++ {
+		vals := make([]interface{}, 0, len(headers))
+		if len(res.StressTime.X) > 0 {
+			if i < len(res.StressTime.X) {
+				vals = append(vals, res.StrainTime.X[i], res.StrainTime.Y[i], res.StrainRateTime.Y[i], res.StressTime.Y[i], res.TrueStrainTime.Y[i], res.TrueStrainRateTime.Y[i], res.TrueStressTime.Y[i])
+			} else {
+				vals = append(vals, "", "", "", "", "", "", "")
+			}
+		}
+		for _, c := range crops {
+			if i < len(c.x) {
+				vals = append(vals, c.x[i], c.y[i])
+			} else {
+				vals = append(vals, "", "")
+			}
+		}
+		cell, _ := excelize.CoordinatesToCellName(1, i+2)
+		if err := sw.SetRow(cell, vals); err != nil {
+			return err
+		}
+	}
+	return sw.Flush()
 }
+
+// saveAsMatLabProject 保存为 MATLAB：一个 .mat 文件内以多个变量存放各测试数据
+func (a *App) saveAsMatLabProject(path string, tests []exportTest) error {
+	file, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	if err := writeMatlabHeader(file); err != nil {
+		return err
+	}
+
+	for i, t := range tests {
+		varName := fmt.Sprintf("test_%02d", i+1)
+		if err := writeMatlabResult(file, varName, t.Result); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeMatlabResult 将单个测试结果写为一个 MATLAB 变量
+func writeMatlabResult(file *os.File, name string, res backend.CalculationResult) error {
+	hasCalc := len(res.StressTime.X) > 0
+	timeData := res.StrainTime.X
+
+	type cropInfo struct {
+		name string
+		x, y []float64
+	}
+	crops := []cropInfo{
+		{"inc_wave", res.IncWaveCrop.X, res.IncWaveCrop.Y},
+		{"ref_wave", res.RefWaveCrop.X, res.RefWaveCrop.Y},
+		{"trans_wave", res.TransWaveCrop.X, res.TransWaveCrop.Y},
+	}
+	maxLen := len(res.StressTime.X)
+	for _, c := range crops {
+		if len(c.x) > maxLen {
+			maxLen = len(c.x)
+		}
+	}
+	columns := [][]float64{}
+	if hasCalc {
+		columns = append(columns, timeData, res.StrainTime.Y, res.StrainRateTime.Y, res.StressTime.Y, res.TrueStrainTime.Y, res.TrueStrainRateTime.Y, res.TrueStressTime.Y)
+	}
+	for _, c := range crops {
+		columns = append(columns, c.x, c.y)
+	}
+	matrix := make([]float64, 0, maxLen*len(columns))
+	for _, column := range columns {
+		for row := 0; row < maxLen; row++ {
+			if row < len(column) {
+				matrix = append(matrix, column[row])
+			} else {
+				matrix = append(matrix, math.NaN())
+			}
+		}
+	}
+	if maxLen > 0 {
+		if err := writeMatlabDoubleMatrix(file, name, maxLen, len(columns), matrix); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func writeMatlabHeader(file *os.File) error {
+	description := fmt.Sprintf("MATLAB 5.0 MAT-file, Created by Hopkinson Decoder on %s", time.Now().Format(time.RFC3339))
+	header := make([]byte, 128)
+	copy(header[:116], []byte(description))
+	header[124] = 0
+	header[125] = 1
+	header[126] = 'I'
+	header[127] = 'M'
+	_, err := file.Write(header)
+	return err
+}
+
+func writeMatlabDoubleMatrix(file *os.File, name string, rows int, cols int, data []float64) error {
+	if rows < 0 || cols < 0 || len(data) != rows*cols {
+		return fmt.Errorf("invalid MATLAB matrix %q dimensions", name)
+	}
+
+	var payload bytes.Buffer
+
+	writeMatlabDataElement(&payload, miUINT32, []uint32{mxDOUBLE_CLASS, 0})
+	writeMatlabDataElement(&payload, miINT32, []int32{int32(rows), int32(cols)})
+	writeMatlabDataElement(&payload, miINT8, []byte(name))
+	writeMatlabDataElement(&payload, miDOUBLE, data)
+
+	matrixBytes := payload.Bytes()
+	if err := binary.Write(file, binary.LittleEndian, uint32(miMATRIX)); err != nil {
+		return err
+	}
+	if err := binary.Write(file, binary.LittleEndian, uint32(len(matrixBytes))); err != nil {
+		return err
+	}
+	_, err := file.Write(matrixBytes)
+	return err
+}
+
+func writeMatlabDataElement[T byte | int32 | uint32 | float64](builder *bytes.Buffer, dataType uint32, values []T) {
+	var raw bytes.Buffer
+	for _, value := range values {
+		_ = binary.Write(&raw, binary.LittleEndian, value)
+	}
+
+	data := raw.Bytes()
+	_ = binary.Write(builder, binary.LittleEndian, dataType)
+	_ = binary.Write(builder, binary.LittleEndian, uint32(len(data)))
+	builder.Write(data)
+	writeMatlabPadding(builder, len(data))
+}
+
+func writeMatlabPadding(builder *bytes.Buffer, size int) {
+	for i := 0; i < (8-size%8)%8; i++ {
+		builder.WriteByte(0)
+	}
+}
+
+func interleaveColumns(columns ...[]float64) []float64 {
+	if len(columns) == 0 {
+		return nil
+	}
+
+	rows := len(columns[0])
+	data := make([]float64, 0, rows*len(columns))
+	for _, column := range columns {
+		if len(column) < rows {
+			rows = len(column)
+		}
+	}
+
+	for col := 0; col < len(columns); col++ {
+		for row := 0; row < rows; row++ {
+			data = append(data, columns[col][row])
+		}
+	}
+	return data
+}
+
+const (
+	miINT8         = 1
+	miUINT32       = 6
+	miINT32        = 5
+	miDOUBLE       = 9
+	miMATRIX       = 14
+	mxDOUBLE_CLASS = 6
+)

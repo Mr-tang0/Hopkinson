@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"embed"
 
 	"github.com/wailsapp/wails/v2"
@@ -18,14 +19,18 @@ func main() {
 	app := NewApp()
 
 	err := wails.Run(&options.App{
-		Title:  "Hopkinson Decoder v1.0.1",
-		Width:  1024,
-		Height: 768,
+		Title:     "Hopkinson Decoder",
+		Width:     1280,
+		Height:    900,
+		Frameless: true,
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},
 		BackgroundColour: &options.RGBA{R: 27, G: 38, B: 54, A: 1},
 		OnStartup:        app.startup,
+		OnBeforeClose: func(ctx context.Context) bool {
+			return app.beforeClose(ctx)
+		},
 		Bind: []interface{}{
 			app,
 		},
