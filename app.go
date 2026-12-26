@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Mr-tang0/pims-gomod/updater"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"github.com/xuri/excelize/v2"
 )
@@ -24,7 +25,7 @@ import (
 type App struct {
 	ctx           context.Context
 	hopBar        *backend.SignalProcessor
-	updateService *backend.UpdateService
+	updateService *updater.UpdateService
 
 	//多测试会话
 	tests    []*TestSession
@@ -60,7 +61,7 @@ func NewApp() *App {
 // so we can call the runtime methods
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
-	a.updateService = &backend.UpdateService{}
+	a.updateService = updater.New(updater.Config{})
 	a.ensureProject()
 	a.ensureTests()
 	a.initialSnapshot, _ = a.projectSnapshot()
@@ -72,13 +73,13 @@ type ConfigData struct {
 	Sample        backend.Sample                  `json:"sample"`
 }
 
-func (a *App) GetLatestRelease() (backend.UpdateResult, error) {
+func (a *App) GetLatestRelease() (updater.UpdateResult, error) {
 	return a.updateService.GetUpdateInfo()
 }
 
 // DownloadUpdate 由软件自身下载更新包，并通过 update:progress 事件推送下载进度
 func (a *App) DownloadUpdate(downloadURL string) (string, error) {
-	return a.updateService.Download(downloadURL, func(p backend.DownloadProgress) {
+	return a.updateService.Download(downloadURL, func(p updater.DownloadProgress) {
 		runtime.EventsEmit(a.ctx, "update:progress", p)
 	})
 }

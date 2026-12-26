@@ -1,8 +1,9 @@
 module Hopkinson_Decoder
 
-go 1.25.0
+go 1.26.4
 
 require (
+	github.com/Mr-tang0/pims-gomod v1.0.2
 	github.com/mjibson/go-dsp v0.0.0-20180508042940-11479a337f12
 	github.com/wailsapp/wails/v2 v2.16.0
 )
